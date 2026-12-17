@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFonts } from 'expo-font';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
   Image,
@@ -17,7 +17,9 @@ import {
 
 import { AppTab, BottomNav } from './src/components/BottomNav';
 import { CaptureFab, CaptureSheet } from './src/components/CaptureSheet';
-import { Transaction } from './src/domain/types';
+import { Transaction, type ParsedPaymentEvent } from './src/domain/types';
+import { parsePaymentEvent } from './src/domain/notificationParser';
+import { AutoCaptureSettingsScreen } from './src/screens/AutoCaptureSettingsScreen';
 import { CaptureScreen, type CaptureEntryMode } from './src/screens/CaptureScreen';
 import { CategorySettingsScreen } from './src/screens/CategorySettingsScreen';
 import { RecordsScreen } from './src/screens/RecordsScreen';
@@ -30,12 +32,23 @@ import { StatsScreen } from './src/screens/StatsScreen';
 import { TransactionEditScreen } from './src/screens/TransactionEditScreen';
 import { UpdateBanner } from './src/components/UpdateBanner';
 import {
+  ackPendingAutoCaptureUndos,
+  ackPendingPaymentEvents,
+  applyAutoCaptureBatch,
   applyExpoUpdate,
+  cancelQueuedAutoCaptureHint,
   checkForAppUpdates,
+  consumePendingEditTransactionId,
   consumePendingScreenCaptures,
   consumePendingScreenCaptureError,
   downloadAndInstallGitHubApk,
+  formatAutoCapturedNotification,
   isGitHubReleaseNewer,
+  peekPendingAutoCaptureUndos,
+  peekPendingPaymentEvents,
+  showAutoCapturedNotification,
+  subscribeAutoCaptureEditRequest,
+  subscribePendingAutoCapture,
 } from './src/services';
 import type { AppUpdateCheckResult } from './src/services';
 import { useHardwareBack } from './src/hooks/useHardwareBack';
@@ -53,11 +66,13 @@ function AppContent() {
     hydrated,
     updateTransaction,
     removeTransaction,
+    mutateDataset,
   } = useAppStore();
   type AppRoute =
     | { type: 'tab'; tab: AppTab }
     | { type: 'capture'; mode?: CaptureEntryMode }
     | { type: 'settings'; section: SettingsDetailSection }
+    | { type: 'auto-capture-settings' }
     | { type: 'category-settings' }
     | { type: 'transaction'; transactionId: string }
     | { type: 'recurring-expenses'; startCreating: boolean };
@@ -78,6 +93,102 @@ function AppContent() {
     setPendingScreenshotError(null);
   }, []);
   const currentRoute = routes[routes.length - 1];
+
+  const drainingAutoCaptureRef = useRef(false);
+  const datasetRef = useRef(dataset);
+  datasetRef.current = dataset;
+
+  const openTransactionById = useCallback((transactionId: string) => {
+    setRoutes((current) => [
+      ...current,
+      { type: 'transaction', transactionId },
+    ]);
+  }, []);
+
+  const drainAutoCaptureQueue = useCallback(async () => {
+    if (drainingAutoCaptureRef.current) {
+      return;
+    }
+    drainingAutoCaptureRef.current = true;
+    try {
+      const [undoIds, pendingEvents] = await Promise.all([
+        peekPendingAutoCaptureUndos().catch(() => []),
+        peekPendingPaymentEvents().catch(() => []),
+      ]);
+      if (undoIds.length === 0 && pendingEvents.length === 0) {
+        return;
+      }
+
+      const defaultCurrency = datasetRef.current.settings.currency;
+      const parsed: ParsedPaymentEvent[] = [];
+      for (const event of pendingEvents) {
+        const result = parsePaymentEvent(event, defaultCurrency);
+        if (result) {
+          parsed.push(result);
+        }
+      }
+
+      let createdTransactions: Transaction[] = [];
+      let snapshotForNotification = datasetRef.current;
+      await mutateDataset((current) => {
+        const batch = applyAutoCaptureBatch(current, parsed, undoIds);
+        createdTransactions = batch.created;
+        snapshotForNotification = batch.nextDataset;
+        return batch.nextDataset;
+      });
+
+      await Promise.all([
+        ackPendingAutoCaptureUndos(undoIds),
+        ackPendingPaymentEvents(pendingEvents.map((event) => event.id)),
+        cancelQueuedAutoCaptureHint(),
+      ]);
+
+      // Notify at most 3 recent creations so returning after days doesn't spam the shade.
+      for (const tx of createdTransactions.slice(0, 3)) {
+        const { title, body } = formatAutoCapturedNotification(
+          tx,
+          snapshotForNotification,
+        );
+        await showAutoCapturedNotification(tx.id, title, body).catch(() => false);
+      }
+    } catch {
+      // Leave un-acked events in native queue for retry on next activation.
+    } finally {
+      drainingAutoCaptureRef.current = false;
+    }
+  }, [mutateDataset]);
+
+  useEffect(() => {
+    if (!hydrated) {
+      return;
+    }
+    const checkEditRequest = () =>
+      consumePendingEditTransactionId()
+        .then((txId) => {
+          if (txId) {
+            openTransactionById(txId);
+          }
+        })
+        .catch(() => undefined);
+
+    void drainAutoCaptureQueue().then(checkEditRequest);
+    const unsubscribePending = subscribePendingAutoCapture(() => {
+      void drainAutoCaptureQueue();
+    });
+    const unsubscribeEdit = subscribeAutoCaptureEditRequest((txId) => {
+      void drainAutoCaptureQueue().then(() => openTransactionById(txId));
+    });
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        void drainAutoCaptureQueue().then(checkEditRequest);
+      }
+    });
+    return () => {
+      unsubscribePending();
+      unsubscribeEdit();
+      appStateSub.remove();
+    };
+  }, [hydrated, drainAutoCaptureQueue, openTransactionById]);
 
   useEffect(() => {
     if (!hydrated) {
@@ -323,6 +434,12 @@ function AppContent() {
         section={currentRoute.section}
         onBack={goBack}
         onOpenSection={openSettingsSection}
+        onOpenAutoCapture={() =>
+          setRoutes((current) => [
+            ...current,
+            { type: 'auto-capture-settings' },
+          ])
+        }
         onOpenCategories={() =>
           setRoutes((current) => [
             ...current,
@@ -340,6 +457,8 @@ function AppContent() {
         }
       />
     );
+  } else if (currentRoute.type === 'auto-capture-settings') {
+    content = <AutoCaptureSettingsScreen theme={theme} onBack={goBack} />;
   } else if (currentRoute.type === 'category-settings') {
     content = <CategorySettingsScreen theme={theme} onBack={goBack} />;
   } else if (currentRoute.type === 'transaction' && editingTransaction) {
@@ -390,6 +509,12 @@ function AppContent() {
           <SettingsScreen
             theme={theme}
             onOpenSection={openSettingsSection}
+            onOpenAutoCapture={() =>
+              setRoutes((current) => [
+                ...current,
+                { type: 'auto-capture-settings' },
+              ])
+            }
             onOpenCategories={() =>
               setRoutes((current) => [
                 ...current,

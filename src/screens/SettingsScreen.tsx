@@ -20,6 +20,7 @@ import { Ionicons } from '@expo/vector-icons';
 
 import { createDemoDataset } from '../domain/demoData';
 import { majorToMinor, minorToMajor } from '../domain/money';
+import { getAutoCaptureSettings } from '../domain/settings';
 import type { AiReasoningEffort } from '../domain/types';
 import {
   API_KEY_STORAGE,
@@ -113,6 +114,7 @@ type SettingsScreenProps = {
   onBack?: () => void;
   onOpenCategories: () => void;
   onOpenRecurringExpenses: () => void;
+  onOpenAutoCapture?: () => void;
 };
 
 type DataAction = 'export' | 'import' | 'demo';
@@ -236,6 +238,7 @@ export function SettingsScreen({
   onBack,
   onOpenCategories,
   onOpenRecurringExpenses,
+  onOpenAutoCapture,
 }: SettingsScreenProps) {
   const { dataset, updateSettings, replaceDataset, clearAll } = useAppStore();
   const settings = dataset.settings;
@@ -1025,6 +1028,20 @@ export function SettingsScreen({
               onPress={() => onOpenSection?.('budget')}
               testID="settings-section-budget"
             />
+            {onOpenAutoCapture ? (
+              <SettingsNavigationRow
+                theme={theme}
+                icon="flash-outline"
+                title="自动记账"
+                detail={
+                  getAutoCaptureSettings(settings).enabled
+                    ? '已开启 · 通知监听与自动入账'
+                    : '未开启 · 告别手动截图'
+                }
+                onPress={onOpenAutoCapture}
+                testID="settings-section-auto-capture"
+              />
+            ) : null}
             <SettingsNavigationRow
               theme={theme}
               icon="book-outline"

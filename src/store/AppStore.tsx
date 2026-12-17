@@ -19,14 +19,19 @@ import {
 import {
   DEFAULT_AI_SETTINGS as DOMAIN_DEFAULT_AI_SETTINGS,
   createDefaultAppSettings,
+  getAutoCaptureSettings,
   normalizeAppSettings,
 } from '../domain/settings';
+import { upsertMerchantCategory } from '../domain/merchantMemory';
 import {
   deleteDataset,
   loadDataset,
   saveDataset,
 } from '../services/storage';
 import { clearAiCapabilityCache } from '../services/aiCapabilities';
+import {
+  syncNativeAutoCaptureConfig,
+} from '../services/nativeNotificationCapture';
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
   ...DOMAIN_DEFAULT_AI_SETTINGS,
@@ -40,8 +45,9 @@ export const EMPTY_DATASET: DomainDataset = {
   recurringExpenses: [],
 };
 
-type SettingsPatch = Partial<Omit<AppSettings, 'ai'>> & {
-  ai?: Partial<AiSettings>;
+type SettingsPatch = Partial<Omit<AppSettings, 'ai' | 'autoCapture'>> & {
+  ai?: Partial<AppSettings['ai']>;
+  autoCapture?: Partial<NonNullable<AppSettings['autoCapture']>>;
 };
 
 type Deferred = {
@@ -56,6 +62,14 @@ type AppStoreValue = {
   addTransaction: (transaction: Transaction) => Promise<void>;
   updateTransaction: (transaction: Transaction) => Promise<void>;
   removeTransaction: (id: string) => Promise<void>;
+  mutateDataset: (
+    updater: (current: DomainDataset) => DomainDataset,
+  ) => Promise<void>;
+  learnMerchantCategory: (
+    merchant: string,
+    categoryId: string,
+    subcategoryId?: string,
+  ) => Promise<void>;
   updateSettings: (patch: SettingsPatch) => Promise<void>;
   addRecurringExpense: (expense: RecurringExpense) => Promise<void>;
   updateRecurringExpense: (expense: RecurringExpense) => Promise<void>;
@@ -188,6 +202,26 @@ export function AppStoreProvider({ children }: PropsWithChildren) {
     [enqueueMutation],
   );
 
+  const mutateDataset = useCallback(
+    (updater: (current: DomainDataset) => DomainDataset) =>
+      enqueueMutation(updater),
+    [enqueueMutation],
+  );
+
+  const learnMerchantCategory = useCallback(
+    (merchant: string, categoryId: string, subcategoryId?: string) =>
+      enqueueMutation((current) => ({
+        ...current,
+        merchantMemory: upsertMerchantCategory(
+          current.merchantMemory,
+          merchant,
+          categoryId,
+          subcategoryId,
+        ),
+      })),
+    [enqueueMutation],
+  );
+
   const updateSettings = useCallback(
     (patch: SettingsPatch) =>
       enqueueMutation((current) => ({
@@ -198,10 +232,28 @@ export function AppStoreProvider({ children }: PropsWithChildren) {
           ai: patch.ai
             ? { ...current.settings.ai, ...patch.ai }
             : current.settings.ai,
+          autoCapture: patch.autoCapture
+            ? {
+                ...getAutoCaptureSettings(current.settings),
+                ...patch.autoCapture,
+              }
+            : current.settings.autoCapture,
         }),
       })),
     [enqueueMutation],
   );
+
+  useEffect(() => {
+    if (!hydrated) {
+      return;
+    }
+    const auto = getAutoCaptureSettings(dataset.settings);
+    void syncNativeAutoCaptureConfig(
+      auto.enabled,
+      auto.accessibilityAssistEnabled,
+      auto.allowedPackages,
+    ).catch(() => undefined);
+  }, [hydrated, dataset.settings]);
 
   const addRecurringExpense = useCallback(
     (expense: RecurringExpense) =>
@@ -272,6 +324,8 @@ export function AppStoreProvider({ children }: PropsWithChildren) {
       addTransaction,
       updateTransaction,
       removeTransaction,
+      mutateDataset,
+      learnMerchantCategory,
       updateSettings,
       addRecurringExpense,
       updateRecurringExpense,
@@ -286,6 +340,8 @@ export function AppStoreProvider({ children }: PropsWithChildren) {
       addTransaction,
       updateTransaction,
       removeTransaction,
+      mutateDataset,
+      learnMerchantCategory,
       updateSettings,
       addRecurringExpense,
       updateRecurringExpense,
