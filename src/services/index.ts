@@ -6,6 +6,7 @@ export * from './secureKey';
 export * from './nativeScreenCapture';
 export * from './nativeNotificationCapture';
 export * from './autoCapturePipeline';
+export * from './autoCaptureAiFallback';
 export * from './exchangeRates';
 export * from './appUpdates';
 export * from './appInstallation';

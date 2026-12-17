@@ -3,6 +3,7 @@ export * from './autoMerge';
 export * from './categories';
 export * from './concurrency';
 export * from './date';
+export * from './deepLink';
 export * from './demoData';
 export * from './merchantMemory';
 export * from './money';

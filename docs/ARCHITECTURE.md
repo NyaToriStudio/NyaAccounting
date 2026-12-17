@@ -48,3 +48,20 @@ investment values.
 The API key is stored in SecureStore on Android/iOS. Web development uses local
 storage and displays a warning because browser storage cannot offer equivalent
 protection.
+
+## Auto-capture path (v2)
+
+See `docs/AUTO_CAPTURE_DESIGN.md` for full details.
+
+1. On Android, `PaymentNotificationListenerService` captures whitelisted payment
+   notifications (WeChat, Alipay, CMB, ICBC, MYbank, Google Play, and SMS apps)
+   and `ScreenCaptureAccessibilityService` optionally extracts text nodes from
+   WeChat/Alipay payment-success screens without taking screenshots.
+2. Native events are persisted to `NotificationCaptureStore` using `peek` + `ack`
+   semantics, alongside an offline `pendingUndoIds` queue.
+3. `AppStore` acts as the single writer: it drains pending undos and events via
+   `applyAutoCaptureBatch`, running local parsing, cross-channel deduplication
+   and merging, foreign-currency reference-rate estimation, recurring-expense
+   linking, merchant category memory, and optional masked text-only AI fallback.
+4. `nyaaccounting://capture-text` exposes the same cross-platform parsing and
+   merging pipeline for future iOS Shortcuts automations.

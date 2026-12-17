@@ -398,3 +398,23 @@ describe('autoMerge & applyAutoCaptureBatch', () => {
     assert.equal(undoRes.nextDataset.transactions.length, 1);
   });
 });
+
+describe('parseAppDeepLink', () => {
+  test('parses capture-text deep link for iOS Shortcuts', () => {
+    const link = domain.parseAppDeepLink(
+      'nyaaccounting://capture-text?source=ios_sms&title=%E6%8B%9B%E5%95%86%E9%93%B6%E8%A1%8C&text=%E6%B6%88%E8%B4%B9%E4%BA%BA%E6%B0%91%E5%B8%8125.00%E5%85%83',
+      BASE_TIME,
+    );
+    assert.equal(link?.type, 'capture-text');
+    assert.equal(link?.event.source, 'shortcut');
+    assert.equal(link?.event.title, '招商银行');
+    assert.equal(link?.event.text, '消费人民币25.00元');
+  });
+
+  test('parses transaction edit deep link and rejects unknown schemes', () => {
+    const link = domain.parseAppDeepLink('nyaaccounting://transaction/tx_123');
+    assert.deepEqual(link, { type: 'transaction', transactionId: 'tx_123' });
+    assert.equal(domain.parseAppDeepLink('https://example.com'), null);
+    assert.equal(domain.parseAppDeepLink('nyaaccounting://capture-text?text='), null);
+  });
+});

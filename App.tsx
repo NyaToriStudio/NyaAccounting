@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
   Image,
+  Linking,
   StyleSheet,
   Text,
   useColorScheme,
@@ -17,8 +18,14 @@ import {
 
 import { AppTab, BottomNav } from './src/components/BottomNav';
 import { CaptureFab, CaptureSheet } from './src/components/CaptureSheet';
-import { Transaction, type ParsedPaymentEvent } from './src/domain/types';
+import {
+  Transaction,
+  type CapturedPaymentEvent,
+  type ParsedPaymentEvent,
+} from './src/domain/types';
+import { parseAppDeepLink } from './src/domain/deepLink';
 import { parsePaymentEvent } from './src/domain/notificationParser';
+import { getAutoCaptureSettings } from './src/domain/settings';
 import { AutoCaptureSettingsScreen } from './src/screens/AutoCaptureSettingsScreen';
 import { CaptureScreen, type CaptureEntryMode } from './src/screens/CaptureScreen';
 import { CategorySettingsScreen } from './src/screens/CategorySettingsScreen';
@@ -46,6 +53,7 @@ import {
   formatAutoCapturedNotification,
   getCachedExchangeRates,
   isGitHubReleaseNewer,
+  parsePaymentEventWithAiFallback,
   peekPendingAutoCaptureUndos,
   peekPendingPaymentEvents,
   refreshExchangeRatesIfStale,
@@ -123,10 +131,22 @@ function AppContent() {
         return;
       }
 
-      const defaultCurrency = datasetRef.current.settings.currency;
+      const currentSettings = datasetRef.current.settings;
+      const autoSettings = getAutoCaptureSettings(currentSettings);
+      const defaultCurrency = currentSettings.currency;
       const parsed: ParsedPaymentEvent[] = [];
+      let aiFallbackCount = 0;
       for (const event of pendingEvents) {
-        const result = parsePaymentEvent(event, defaultCurrency);
+        let result = parsePaymentEvent(event, defaultCurrency);
+        if (
+          !result &&
+          autoSettings.aiFallbackEnabled &&
+          currentSettings.ai.enabled &&
+          aiFallbackCount < 5
+        ) {
+          aiFallbackCount += 1;
+          result = await parsePaymentEventWithAiFallback(event, currentSettings);
+        }
         if (result) {
           parsed.push(result);
         }
@@ -174,6 +194,66 @@ function AppContent() {
       drainingAutoCaptureRef.current = false;
     }
   }, [mutateDataset]);
+
+  const ingestShortcutEvent = useCallback(
+    async (event: CapturedPaymentEvent) => {
+      const currentSettings = datasetRef.current.settings;
+      const autoSettings = getAutoCaptureSettings(currentSettings);
+      const defaultCurrency = currentSettings.currency;
+      let parsed = parsePaymentEvent(event, defaultCurrency);
+      if (!parsed && autoSettings.aiFallbackEnabled && currentSettings.ai.enabled) {
+        parsed = await parsePaymentEventWithAiFallback(event, currentSettings);
+      }
+      if (!parsed) {
+        return;
+      }
+      const rateSnapshot =
+        parsed.currency !== defaultCurrency
+          ? await getCachedExchangeRates()
+          : null;
+      if (parsed.currency !== defaultCurrency) {
+        void refreshExchangeRatesIfStale();
+      }
+      let created: Transaction[] = [];
+      let snapshot = datasetRef.current;
+      await mutateDataset((current) => {
+        const batch = applyAutoCaptureBatch(current, [parsed], [], {
+          convertForeignMinor: rateSnapshot
+            ? (amountMinor, fromCurrency, toCurrency) =>
+                convertAmountMinor(amountMinor, fromCurrency, toCurrency, rateSnapshot)
+            : undefined,
+        });
+        created = batch.created;
+        snapshot = batch.nextDataset;
+        return batch.nextDataset;
+      });
+      for (const tx of created) {
+        const { title, body } = formatAutoCapturedNotification(tx, snapshot);
+        await showAutoCapturedNotification(tx.id, title, body).catch(() => false);
+      }
+    },
+    [mutateDataset],
+  );
+
+  useEffect(() => {
+    if (!hydrated) {
+      return;
+    }
+    const handleUrl = (url: string | null) => {
+      const link = parseAppDeepLink(url);
+      if (!link) return;
+      if (link.type === 'transaction') {
+        void drainAutoCaptureQueue().then(() =>
+          openTransactionById(link.transactionId),
+        );
+      } else if (link.type === 'capture-text') {
+        void ingestShortcutEvent(link.event);
+      }
+    };
+    void Linking.getInitialURL().then(handleUrl).catch(() => undefined);
+    const sub = Linking.addEventListener('url', ({ url }) => handleUrl(url));
+    return () => sub.remove();
+  }, [hydrated, drainAutoCaptureQueue, ingestShortcutEvent, openTransactionById]);
 
   useEffect(() => {
     if (!hydrated) {
