@@ -14,6 +14,7 @@
   },
   "include": [
     "../src/domain/**/*.ts",
+    "../src/services/autoCapturePipeline.ts",
     "../src/services/updateManifest.ts",
     "../src/services/ai.ts",
     "../src/services/aiCapabilities.ts",

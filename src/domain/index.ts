@@ -1,4 +1,5 @@
 export * from './analytics';
+export * from './autoMerge';
 export * from './categories';
 export * from './concurrency';
 export * from './date';

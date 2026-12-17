@@ -20,6 +20,8 @@ import type {
 export interface RecurringExpenseMatchInput {
   amountMinor: number | null;
   currency: CurrencyCode | null;
+  convertedAmountMinor?: number | null;
+  convertedCurrency?: CurrencyCode | null;
   merchant: string;
   description?: string;
   categoryId?: CategoryId | null;
@@ -65,11 +67,23 @@ export function findRecurringExpenseMatch(
   }
 
   const matches = recurringExpenses.filter((expense) => {
-    if (
-      !expense.active ||
-      expense.amountMinor !== input.amountMinor ||
-      expense.currency !== input.currency
-    ) {
+    if (!expense.active) {
+      return false;
+    }
+
+    const exactMatch =
+      expense.amountMinor === input.amountMinor &&
+      expense.currency === input.currency;
+    const convertedMatch =
+      !exactMatch &&
+      typeof input.convertedAmountMinor === 'number' &&
+      input.convertedAmountMinor > 0 &&
+      input.convertedCurrency === expense.currency &&
+      Math.abs(input.convertedAmountMinor - expense.amountMinor) /
+        Math.max(expense.amountMinor, input.convertedAmountMinor) <=
+        0.05;
+
+    if (!exactMatch && !convertedMatch) {
       return false;
     }
 

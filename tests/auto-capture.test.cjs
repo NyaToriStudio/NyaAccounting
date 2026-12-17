@@ -188,3 +188,213 @@ describe('merchantMemory & autoCapture settings', () => {
     assert.ok(settings.autoCapture?.allowedPackages.includes('com.tencent.mm'));
   });
 });
+
+const pipeline = require('../.test-build-tests/services/autoCapturePipeline.js');
+
+function makeDataset(overrides = {}) {
+  return {
+    settings: domain.createDefaultAppSettings(overrides.settings),
+    transactions: overrides.transactions ?? [],
+    recurringExpenses: overrides.recurringExpenses ?? [],
+    merchantMemory: overrides.merchantMemory ?? [],
+  };
+}
+
+const mockConvert = (amountMinor, from, to) => {
+  if (from === 'USD' && to === 'CNY') {
+    return {
+      convertedAmountMinor: Math.round(amountMinor * 7.25),
+      exchangeRate: 7.25,
+    };
+  }
+  return null;
+};
+
+describe('autoMerge & applyAutoCaptureBatch', () => {
+  test('merges Alipay + CMB same-currency notifications into one transaction', () => {
+    const alipay = domain.parsePaymentEvent({
+      id: 'm1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝',
+      text: '支出 50.00 元，商户：星巴克',
+      postTimeMs: BASE_TIME,
+    });
+    const cmb = domain.parsePaymentEvent({
+      id: 'm2',
+      source: 'notification',
+      packageName: 'cmb.pb',
+      title: '招商银行',
+      text: '您尾号1234的信用卡快捷支付人民币50.00元，商户：支付宝-星巴克',
+      postTimeMs: BASE_TIME + 4_000,
+    });
+    assert.ok(alipay && cmb);
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [alipay, cmb], []);
+    assert.equal(res.created.length, 1);
+    assert.equal(res.updated.length, 1);
+    assert.equal(res.nextDataset.transactions.length, 1);
+    const tx = res.nextDataset.transactions[0];
+    assert.equal(tx.amountMinor, 5000);
+    assert.equal(tx.merchant, '星巴克');
+    assert.equal(tx.paymentChannel, 'alipay');
+    assert.equal(tx.fundingInstrument?.last4, '1234');
+    assert.equal(tx.mergedSourceFingerprints?.length, 1);
+  });
+
+  test('upgrades placeholder merchant when CMB arrives before Alipay', () => {
+    const cmb = domain.parsePaymentEvent({
+      id: 'r1',
+      source: 'notification',
+      packageName: 'cmb.pb',
+      title: '招商银行',
+      text: '您尾号1234的信用卡通过支付宝快捷支付人民币42.00元',
+      postTimeMs: BASE_TIME,
+    });
+    const alipay = domain.parsePaymentEvent({
+      id: 'r2',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝',
+      text: '支出 42.00 元，商户：盒马鲜生',
+      postTimeMs: BASE_TIME + 3_000,
+    });
+    assert.ok(cmb && alipay);
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [cmb, alipay], []);
+    assert.equal(res.nextDataset.transactions.length, 1);
+    assert.equal(res.nextDataset.transactions[0].merchant, '盒马鲜生');
+    assert.equal(res.nextDataset.transactions[0].fundingInstrument?.last4, '1234');
+  });
+
+  test('merges Google Play USD + bank CNY auto-conversion and upgrades estimated to actual', () => {
+    const gp = domain.parsePaymentEvent({
+      id: 'g1',
+      source: 'notification',
+      packageName: 'com.android.vending',
+      title: 'Google Play',
+      text: 'Payment of US$9.99 was successful.',
+      postTimeMs: BASE_TIME,
+    });
+    const cmb = domain.parsePaymentEvent({
+      id: 'g2',
+      source: 'notification',
+      packageName: 'cmb.pb',
+      title: '招商银行',
+      text: '您尾号4321信用卡消费人民币72.90元，商户：GOOGLE *YouTube',
+      postTimeMs: BASE_TIME + 10_000,
+    });
+    assert.ok(gp && cmb);
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [gp, cmb], [], {
+      convertForeignMinor: mockConvert,
+    });
+    assert.equal(res.nextDataset.transactions.length, 1);
+    const tx = res.nextDataset.transactions[0];
+    assert.equal(tx.currency, 'USD');
+    assert.equal(tx.amountMinor, 999);
+    assert.equal(tx.convertedCurrency, 'CNY');
+    assert.equal(tx.convertedAmountMinor, 7290);
+    assert.equal(tx.conversionSource, 'actual');
+    assert.equal(tx.fundingInstrument?.last4, '4321');
+  });
+
+  test('merges cross-day refunds within 5 days', () => {
+    const alipayRefund = domain.parsePaymentEvent({
+      id: 'rf1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝',
+      text: '退款成功 35.00 元，商户：淘宝',
+      postTimeMs: BASE_TIME,
+    });
+    const bankRefund = domain.parsePaymentEvent({
+      id: 'rf2',
+      source: 'notification',
+      packageName: 'cmb.pb',
+      title: '招商银行',
+      text: '您尾号1234信用卡退货入账人民币35.00元，商户：支付宝-淘宝',
+      postTimeMs: BASE_TIME + 3 * 24 * 60 * 60 * 1000,
+    });
+    assert.ok(alipayRefund && bankRefund);
+
+    const res = pipeline.applyAutoCaptureBatch(
+      makeDataset(),
+      [alipayRefund, bankRefund],
+      [],
+    );
+    assert.equal(res.nextDataset.transactions.length, 1);
+    assert.equal(res.nextDataset.transactions[0].kind, 'refund');
+  });
+
+  test('links recurring expense, applies merchant memory, and flags large expenses', () => {
+    const dataset = makeDataset({
+      settings: {
+        autoCapture: { largeExpenseReviewThresholdMinor: 100000 },
+      },
+      recurringExpenses: [
+        {
+          schemaVersion: 1,
+          id: 'rec_gp',
+          name: 'Google Play',
+          merchant: 'Google Play',
+          amountMinor: 999,
+          currency: 'USD',
+          categoryId: 'digital',
+          cadence: 'monthly',
+          interval: 1,
+          startDate: '2026-01-01',
+          active: true,
+          paymentChannel: 'other',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      merchantMemory: [
+        {
+          merchantKey: '星巴克',
+          categoryId: 'food',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    });
+
+    const gp = domain.parsePaymentEvent({
+      id: 'p1',
+      source: 'notification',
+      packageName: 'com.android.vending',
+      title: 'Google Play',
+      text: 'Payment of US$9.99 successful.',
+      postTimeMs: BASE_TIME,
+    });
+    const coffee = domain.parsePaymentEvent({
+      id: 'p2',
+      source: 'notification',
+      packageName: 'com.tencent.mm',
+      title: '微信支付',
+      text: '微信支付凭证：¥1200.00，收款方：星巴克',
+      postTimeMs: BASE_TIME + 1_000,
+    });
+    assert.ok(gp && coffee);
+
+    const res = pipeline.applyAutoCaptureBatch(dataset, [gp, coffee], [], {
+      convertForeignMinor: mockConvert,
+    });
+    const gpTx = res.nextDataset.transactions.find((t) => t.currency === 'USD');
+    const coffeeTx = res.nextDataset.transactions.find((t) => t.currency === 'CNY');
+    assert.equal(gpTx?.recurringExpenseId, 'rec_gp');
+    assert.equal(gpTx?.categoryId, 'digital');
+    assert.equal(gpTx?.conversionSource, 'estimated');
+    assert.equal(coffeeTx?.categoryId, 'food');
+    assert.equal(coffeeTx?.needsReview, true);
+
+    // Offline undo removes the transaction
+    const undoRes = pipeline.applyAutoCaptureBatch(
+      res.nextDataset,
+      [],
+      [coffeeTx.id],
+    );
+    assert.deepEqual(undoRes.undoneIds, [coffeeTx.id]);
+    assert.equal(undoRes.nextDataset.transactions.length, 1);
+  });
+});

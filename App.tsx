@@ -41,11 +41,14 @@ import {
   consumePendingEditTransactionId,
   consumePendingScreenCaptures,
   consumePendingScreenCaptureError,
+  convertAmountMinor,
   downloadAndInstallGitHubApk,
   formatAutoCapturedNotification,
+  getCachedExchangeRates,
   isGitHubReleaseNewer,
   peekPendingAutoCaptureUndos,
   peekPendingPaymentEvents,
+  refreshExchangeRatesIfStale,
   showAutoCapturedNotification,
   subscribeAutoCaptureEditRequest,
   subscribePendingAutoCapture,
@@ -128,10 +131,23 @@ function AppContent() {
         }
       }
 
+      const hasForeign = parsed.some((item) => item.currency !== defaultCurrency);
+      const rateSnapshot = hasForeign
+        ? await getCachedExchangeRates()
+        : null;
+      if (hasForeign) {
+        void refreshExchangeRatesIfStale();
+      }
+
       let createdTransactions: Transaction[] = [];
       let snapshotForNotification = datasetRef.current;
       await mutateDataset((current) => {
-        const batch = applyAutoCaptureBatch(current, parsed, undoIds);
+        const batch = applyAutoCaptureBatch(current, parsed, undoIds, {
+          convertForeignMinor: rateSnapshot
+            ? (amountMinor, fromCurrency, toCurrency) =>
+                convertAmountMinor(amountMinor, fromCurrency, toCurrency, rateSnapshot)
+            : undefined,
+        });
         createdTransactions = batch.created;
         snapshotForNotification = batch.nextDataset;
         return batch.nextDataset;

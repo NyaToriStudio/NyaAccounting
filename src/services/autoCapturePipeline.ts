@@ -1,3 +1,4 @@
+import { findAndMergeParsedEvent } from '../domain/autoMerge';
 import { getCategoryDefinition } from '../domain/categories';
 import { findMerchantCategory } from '../domain/merchantMemory';
 import { formatMoneyMinor } from '../domain/money';
@@ -13,18 +14,12 @@ import type {
 export interface AutoCaptureBatchOptions {
   nowIso?: string;
   createId?: () => string;
-  /** Optional hook to merge a parsed event into an existing transaction (Phase 2). */
-  mergeIntoExisting?: (
-    parsed: ParsedPaymentEvent,
-    transactions: readonly Transaction[],
-    nowIso: string,
-  ) => { index: number; updated: Transaction } | null;
-  /** Optional hook to attach estimated foreign currency conversion (Phase 2). */
-  applyForeignEstimate?: (
-    transaction: Transaction,
-    defaultCurrency: string,
-    nowIso: string,
-  ) => Transaction;
+  /** Optional converter used to estimate foreign currency amounts. */
+  convertForeignMinor?: (
+    amountMinor: number,
+    fromCurrency: string,
+    toCurrency: string,
+  ) => { convertedAmountMinor: number; exchangeRate: number } | null;
 }
 
 export interface AutoCaptureBatchResult {
@@ -95,49 +90,63 @@ export function applyAutoCaptureBatch(
       continue;
     }
 
-    if (options.mergeIntoExisting) {
-      const merged = options.mergeIntoExisting(parsed, transactions, nowIso);
-      if (merged) {
-        let mergedTx = merged.updated;
-        if (
-          !mergedTx.recurringExpenseId &&
-          mergedTx.kind === 'expense'
-        ) {
-          const recurring = findRecurringExpenseMatch(
-            {
-              amountMinor: mergedTx.amountMinor,
-              currency: mergedTx.currency,
-              merchant: mergedTx.merchant,
-              description: mergedTx.description,
-            },
-            current.recurringExpenses,
-          );
-          if (recurring) {
-            mergedTx = {
-              ...mergedTx,
-              recurringExpenseId: recurring.id,
-              categoryId: recurring.categoryId,
-              ...(recurring.subcategoryId
-                ? { subcategoryId: recurring.subcategoryId }
-                : {}),
-            };
-          }
+    const merged = findAndMergeParsedEvent(parsed, transactions, nowIso, {
+      estimateConvertedMinor: options.convertForeignMinor
+        ? (amountMinor, fromCurrency, toCurrency) =>
+            options.convertForeignMinor?.(amountMinor, fromCurrency, toCurrency)
+              ?.convertedAmountMinor ?? null
+        : undefined,
+    });
+    if (merged) {
+      let mergedTx = merged.updated;
+      if (!mergedTx.recurringExpenseId && mergedTx.kind === 'expense') {
+        const recurring = findRecurringExpenseMatch(
+          {
+            amountMinor: mergedTx.amountMinor,
+            currency: mergedTx.currency,
+            convertedAmountMinor: mergedTx.convertedAmountMinor,
+            convertedCurrency: mergedTx.convertedCurrency,
+            merchant: mergedTx.merchant,
+            description: mergedTx.description,
+          },
+          current.recurringExpenses,
+        );
+        if (recurring) {
+          mergedTx = {
+            ...mergedTx,
+            recurringExpenseId: recurring.id,
+            categoryId: recurring.categoryId,
+            ...(recurring.subcategoryId
+              ? { subcategoryId: recurring.subcategoryId }
+              : {}),
+          };
         }
-        transactions[merged.index] = mergedTx;
-        updated.push(mergedTx);
-        changed = true;
-        continue;
       }
+      transactions[merged.index] = mergedTx;
+      updated.push(mergedTx);
+      changed = true;
+      continue;
     }
 
-    // Settlement-only notices without a prior pending/matching transaction
-    // should not fabricate a duplicate unless no prior transaction exists.
+    const estimatedConversion =
+      autoSettings.autoEstimateForeignCurrency &&
+      parsed.currency !== defaultCurrency &&
+      options.convertForeignMinor
+        ? options.convertForeignMinor(
+            parsed.amountMinor,
+            parsed.currency,
+            defaultCurrency,
+          )
+        : null;
+
     const recurringMatch =
       parsed.kind === 'expense'
         ? findRecurringExpenseMatch(
             {
               amountMinor: parsed.amountMinor,
               currency: parsed.currency,
+              convertedAmountMinor: estimatedConversion?.convertedAmountMinor,
+              convertedCurrency: estimatedConversion ? defaultCurrency : undefined,
               merchant: parsed.merchant,
               description: parsed.description,
             },
@@ -184,12 +193,15 @@ export function applyAutoCaptureBatch(
       confirmedAt: nowIso,
     };
 
-    if (
-      autoSettings.autoEstimateForeignCurrency &&
-      tx.currency !== defaultCurrency &&
-      options.applyForeignEstimate
-    ) {
-      tx = options.applyForeignEstimate(tx, defaultCurrency, nowIso);
+    if (estimatedConversion) {
+      tx = {
+        ...tx,
+        convertedCurrency: defaultCurrency,
+        convertedAmountMinor: estimatedConversion.convertedAmountMinor,
+        exchangeRate: estimatedConversion.exchangeRate,
+        conversionSource: 'estimated',
+        conversionUpdatedAt: nowIso,
+      };
     }
 
     const effectiveDefaultMinor =
