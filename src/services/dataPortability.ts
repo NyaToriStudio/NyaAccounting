@@ -3,8 +3,11 @@ import type { DocumentPickerAsset } from 'expo-document-picker';
 import { Platform } from 'react-native';
 
 import { isLocalDate, isLocalTime } from '../domain/date';
+import { normalizeMerchantMemory } from '../domain/merchantMemory';
 import { normalizeAppSettings } from '../domain/settings';
 import {
+  AUTO_POST_MODES,
+  CONVERSION_SOURCES,
   FUNDING_INSTRUMENT_TYPES,
   RECURRENCE_CADENCES,
   TRANSACTION_KINDS,
@@ -32,6 +35,8 @@ const recurrenceCadences = new Set<string>(RECURRENCE_CADENCES);
 const transactionKinds = new Set<string>(TRANSACTION_KINDS);
 const transactionSources = new Set<string>(TRANSACTION_SOURCES);
 const transactionStatuses = new Set<string>(TRANSACTION_STATUSES);
+const conversionSources = new Set<string>(CONVERSION_SOURCES);
+const autoPostModes = new Set<string>(AUTO_POST_MODES);
 
 type BackupEnvelopeV1 = {
   format: typeof DATASET_BACKUP_FORMAT;
@@ -230,6 +235,13 @@ function validateTransaction(
     transaction.conversionUpdatedAt,
     `${path}.conversionUpdatedAt`,
   );
+  if (transaction.conversionSource !== undefined) {
+    expectEnum(
+      transaction.conversionSource,
+      conversionSources,
+      `${path}.conversionSource`,
+    );
+  }
   if (transaction.isUnexpected !== undefined) {
     expectBoolean(transaction.isUnexpected, `${path}.isUnexpected`);
   }
@@ -264,6 +276,20 @@ function validateTransaction(
   validateStringArray(transaction.tags, `${path}.tags`, 100, 200);
   expectEnum(transaction.source, transactionSources, `${path}.source`);
   expectOptionalString(transaction.sourceFingerprint, `${path}.sourceFingerprint`, 1_000);
+  if (transaction.mergedSourceFingerprints !== undefined) {
+    validateStringArray(
+      transaction.mergedSourceFingerprints,
+      `${path}.mergedSourceFingerprints`,
+      50,
+      1_000,
+    );
+  }
+  if (transaction.autoCaptured !== undefined) {
+    expectBoolean(transaction.autoCaptured, `${path}.autoCaptured`);
+  }
+  if (transaction.needsReview !== undefined) {
+    expectBoolean(transaction.needsReview, `${path}.needsReview`);
+  }
   expectTimestamp(transaction.createdAt, `${path}.createdAt`);
   expectTimestamp(transaction.updatedAt, `${path}.updatedAt`);
   if (transaction.confirmedAt !== undefined) {
@@ -520,6 +546,56 @@ function validateSettings(value: unknown): AppSettings {
   }
   expectBoolean(ai.sendImages, `${path}.ai.sendImages`);
 
+  if (settings.autoCapture !== undefined) {
+    const autoCapture = expectRecord(
+      settings.autoCapture,
+      `${path}.autoCapture`,
+    );
+    if (autoCapture.enabled !== undefined) {
+      expectBoolean(autoCapture.enabled, `${path}.autoCapture.enabled`);
+    }
+    if (autoCapture.accessibilityAssistEnabled !== undefined) {
+      expectBoolean(
+        autoCapture.accessibilityAssistEnabled,
+        `${path}.autoCapture.accessibilityAssistEnabled`,
+      );
+    }
+    if (autoCapture.autoPostMode !== undefined) {
+      expectEnum(
+        autoCapture.autoPostMode,
+        autoPostModes,
+        `${path}.autoCapture.autoPostMode`,
+      );
+    }
+    if (autoCapture.allowedPackages !== undefined) {
+      validateStringArray(
+        autoCapture.allowedPackages,
+        `${path}.autoCapture.allowedPackages`,
+        200,
+        200,
+      );
+    }
+    if (autoCapture.aiFallbackEnabled !== undefined) {
+      expectBoolean(
+        autoCapture.aiFallbackEnabled,
+        `${path}.autoCapture.aiFallbackEnabled`,
+      );
+    }
+    if (autoCapture.autoEstimateForeignCurrency !== undefined) {
+      expectBoolean(
+        autoCapture.autoEstimateForeignCurrency,
+        `${path}.autoCapture.autoEstimateForeignCurrency`,
+      );
+    }
+    if (autoCapture.largeExpenseReviewThresholdMinor !== undefined) {
+      expectSafeInteger(
+        autoCapture.largeExpenseReviewThresholdMinor,
+        `${path}.autoCapture.largeExpenseReviewThresholdMinor`,
+        { minimum: 1 },
+      );
+    }
+  }
+
   return normalizedSettings;
 }
 
@@ -587,10 +663,30 @@ export function validateDomainDataset(value: unknown): DomainDataset {
   );
   assertUniqueIds(recurringExpenses, 'dataset.recurringExpenses');
 
+  const merchantMemory =
+    dataset.merchantMemory !== undefined
+      ? (() => {
+          if (!Array.isArray(dataset.merchantMemory)) {
+            validationError('dataset.merchantMemory', '应为数组。');
+          }
+          if (dataset.merchantMemory.length > 5_000) {
+            validationError(
+              'dataset.merchantMemory',
+              '商户分类记忆过多，最多允许 5000 条。',
+            );
+          }
+          return normalizeMerchantMemory(
+            dataset.merchantMemory,
+            settings.categories,
+          );
+        })()
+      : [];
+
   return {
     settings,
     transactions,
     recurringExpenses,
+    ...(merchantMemory.length > 0 ? { merchantMemory } : {}),
   };
 }
 

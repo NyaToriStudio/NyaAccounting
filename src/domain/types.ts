@@ -98,9 +98,16 @@ export const TRANSACTION_SOURCES = [
   'manual',
   'import',
   'demo',
+  'notification',
+  'accessibility',
+  'shortcut',
 ] as const;
 
 export type TransactionSource = (typeof TRANSACTION_SOURCES)[number];
+
+export const CONVERSION_SOURCES = ['estimated', 'actual', 'manual'] as const;
+
+export type ConversionSource = (typeof CONVERSION_SOURCES)[number];
 
 export type CurrencyCode = string;
 export type LocalDate = string;
@@ -126,6 +133,8 @@ export interface Transaction {
   exchangeRate?: number;
   /** When the conversion was last entered or updated. */
   conversionUpdatedAt?: string;
+  /** Indicates whether convertedAmountMinor is estimated, bank-settled, or manually entered. */
+  conversionSource?: ConversionSource;
   /** User-marked spending that was outside the planned budget. */
   isUnexpected?: boolean;
   /**
@@ -148,6 +157,12 @@ export interface Transaction {
   tags: string[];
   source: TransactionSource;
   sourceFingerprint?: string;
+  /** Additional native/channel event fingerprints merged into this transaction. */
+  mergedSourceFingerprints?: string[];
+  /** True when created automatically without explicit per-item confirmation. */
+  autoCaptured?: boolean;
+  /** True when flagged for quick manual review (e.g. ambiguous match or large amount). */
+  needsReview?: boolean;
   createdAt: string;
   updatedAt: string;
   confirmedAt?: string;
@@ -348,6 +363,70 @@ export const AI_REASONING_EFFORTS = [
 
 export type AiReasoningEffort = (typeof AI_REASONING_EFFORTS)[number];
 
+export const AUTO_POST_MODES = ['auto_post', 'review_all'] as const;
+
+export type AutoPostMode = (typeof AUTO_POST_MODES)[number];
+
+export interface AutoCaptureSettings {
+  enabled: boolean;
+  accessibilityAssistEnabled: boolean;
+  autoPostMode: AutoPostMode;
+  allowedPackages: string[];
+  aiFallbackEnabled: boolean;
+  autoEstimateForeignCurrency: boolean;
+  largeExpenseReviewThresholdMinor?: number;
+}
+
+export interface MerchantCategoryRule {
+  merchantKey: string;
+  merchantLabel?: string;
+  categoryId: CategoryId;
+  subcategoryId?: string;
+  updatedAt: string;
+}
+
+export const CAPTURED_EVENT_SOURCES = [
+  'notification',
+  'accessibility',
+  'shortcut',
+] as const;
+
+export type CapturedEventSource = (typeof CAPTURED_EVENT_SOURCES)[number];
+
+export interface CapturedPaymentEvent {
+  id: string;
+  source: CapturedEventSource;
+  packageName: string;
+  title: string;
+  text: string;
+  postTimeMs: number;
+  notificationKey?: string;
+  fingerprint?: string;
+}
+
+export type CapturedEventRole = 'frontend' | 'backend' | 'unknown';
+
+export interface ParsedPaymentEvent {
+  eventId: string;
+  source: CapturedEventSource;
+  role: CapturedEventRole;
+  kind: TransactionKind;
+  amountMinor: number;
+  currency: CurrencyCode;
+  date: LocalDate;
+  time: LocalTime;
+  merchant: string;
+  isPlaceholderMerchant?: boolean;
+  description?: string;
+  paymentChannel: PaymentChannel;
+  fundingInstrument?: FundingInstrument;
+  thirdPartyChannelHint?: PaymentChannel;
+  isSettlementNotice?: boolean;
+  confidence: number;
+  fingerprint: string;
+  parserId: string;
+}
+
 export interface AppSettings {
   schemaVersion: 1;
   currency: CurrencyCode;
@@ -366,10 +445,12 @@ export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
   deleteRawSourcesAfterConfirmation: boolean;
   ai: AiSettings;
+  autoCapture?: AutoCaptureSettings;
 }
 
 export interface DomainDataset {
   settings: AppSettings;
   transactions: Transaction[];
   recurringExpenses: RecurringExpense[];
+  merchantMemory?: MerchantCategoryRule[];
 }

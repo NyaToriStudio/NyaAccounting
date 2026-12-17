@@ -1,7 +1,10 @@
 import {
   AI_REASONING_EFFORTS,
+  AUTO_POST_MODES,
   type AiSettings,
   type AppSettings,
+  type AutoCaptureSettings,
+  type AutoPostMode,
   type CategoryDefinition,
   type CategoryId,
   type PaymentChannelDefinition,
@@ -27,6 +30,33 @@ export const DEFAULT_AI_SETTINGS: Readonly<AiSettings> = {
   sendImages: true,
 };
 
+export const DEFAULT_AUTO_CAPTURE_PACKAGES: readonly string[] = [
+  'com.tencent.mm',
+  'com.eg.android.AlipayGphone',
+  'cmb.pb',
+  'com.cmbchina.ccd.pluto.cmbActivity',
+  'com.icbc',
+  'com.icbc.elife',
+  'com.mybank.android.phone',
+  'com.android.vending',
+  'com.google.android.apps.messaging',
+  'com.android.mms',
+  'com.samsung.android.messaging',
+  'com.miui.sms',
+  'com.huawei.message',
+  'com.coloros.mms',
+  'com.vivo.message',
+] as const;
+
+export const DEFAULT_AUTO_CAPTURE_SETTINGS: Readonly<AutoCaptureSettings> = {
+  enabled: false,
+  accessibilityAssistEnabled: true,
+  autoPostMode: 'auto_post',
+  allowedPackages: [...DEFAULT_AUTO_CAPTURE_PACKAGES],
+  aiFallbackEnabled: false,
+  autoEstimateForeignCurrency: true,
+};
+
 export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = {
   schemaVersion: 1,
   currency: 'CNY',
@@ -44,10 +74,15 @@ export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = {
   theme: 'system',
   deleteRawSourcesAfterConfirmation: true,
   ai: DEFAULT_AI_SETTINGS,
+  autoCapture: {
+    ...DEFAULT_AUTO_CAPTURE_SETTINGS,
+    allowedPackages: [...DEFAULT_AUTO_CAPTURE_PACKAGES],
+  },
 };
 
-export type AppSettingsPatch = Partial<Omit<AppSettings, 'ai'>> & {
+export type AppSettingsPatch = Partial<Omit<AppSettings, 'ai' | 'autoCapture'>> & {
   ai?: Partial<AiSettings>;
+  autoCapture?: Partial<AutoCaptureSettings>;
 };
 
 function safeNonNegativeInteger(
@@ -126,6 +161,68 @@ function normalizePaymentChannels(value: unknown): PaymentChannelDefinition[] {
   return normalized;
 }
 
+export function normalizeAutoCaptureSettings(
+  input: unknown,
+): AutoCaptureSettings {
+  const defaults: AutoCaptureSettings = {
+    ...DEFAULT_AUTO_CAPTURE_SETTINGS,
+    allowedPackages: [...DEFAULT_AUTO_CAPTURE_PACKAGES],
+  };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return defaults;
+  }
+  const record = input as Record<string, unknown>;
+  const allowedPackages = Array.isArray(record.allowedPackages)
+    ? Array.from(
+        new Set(
+          record.allowedPackages
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0 && item.length <= 200),
+        ),
+      )
+    : defaults.allowedPackages;
+  const autoPostMode: AutoPostMode =
+    typeof record.autoPostMode === 'string' &&
+    (AUTO_POST_MODES as readonly string[]).includes(record.autoPostMode)
+      ? (record.autoPostMode as AutoPostMode)
+      : defaults.autoPostMode;
+  const threshold =
+    typeof record.largeExpenseReviewThresholdMinor === 'number' &&
+    Number.isSafeInteger(record.largeExpenseReviewThresholdMinor) &&
+    record.largeExpenseReviewThresholdMinor > 0
+      ? record.largeExpenseReviewThresholdMinor
+      : undefined;
+
+  return {
+    enabled:
+      typeof record.enabled === 'boolean' ? record.enabled : defaults.enabled,
+    accessibilityAssistEnabled:
+      typeof record.accessibilityAssistEnabled === 'boolean'
+        ? record.accessibilityAssistEnabled
+        : defaults.accessibilityAssistEnabled,
+    autoPostMode,
+    allowedPackages,
+    aiFallbackEnabled:
+      typeof record.aiFallbackEnabled === 'boolean'
+        ? record.aiFallbackEnabled
+        : defaults.aiFallbackEnabled,
+    autoEstimateForeignCurrency:
+      typeof record.autoEstimateForeignCurrency === 'boolean'
+        ? record.autoEstimateForeignCurrency
+        : defaults.autoEstimateForeignCurrency,
+    ...(threshold !== undefined
+      ? { largeExpenseReviewThresholdMinor: threshold }
+      : {}),
+  };
+}
+
+export function getAutoCaptureSettings(
+  settings: Pick<AppSettings, 'autoCapture'>,
+): AutoCaptureSettings {
+  return normalizeAutoCaptureSettings(settings.autoCapture);
+}
+
 export function createDefaultAppSettings(
   patch: AppSettingsPatch = {},
 ): AppSettings {
@@ -155,6 +252,7 @@ export function createDefaultAppSettings(
       ...DEFAULT_AI_SETTINGS,
       ...patch.ai,
     },
+    autoCapture: normalizeAutoCaptureSettings(patch.autoCapture),
   };
 }
 
@@ -276,5 +374,6 @@ export function normalizeAppSettings(input: unknown): AppSettings {
           ? rawAi.sendImages
           : DEFAULT_AI_SETTINGS.sendImages,
     },
+    autoCapture: normalizeAutoCaptureSettings(record.autoCapture),
   };
 }

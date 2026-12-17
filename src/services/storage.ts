@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { isLocalTime } from '../domain/date';
+import { normalizeMerchantMemory } from '../domain/merchantMemory';
 import { normalizeAppSettings } from '../domain/settings';
 import {
   DomainDataset,
@@ -87,10 +88,17 @@ export function parseDatasetJson(raw: string): DomainDataset {
     throw new Error('备份文件包含无法识别的订阅项目。');
   }
 
+  const settings = normalizeAppSettings(parsed.settings);
+  const merchantMemory = normalizeMerchantMemory(
+    parsed.merchantMemory,
+    settings.categories,
+  );
+
   return {
-    settings: normalizeAppSettings(parsed.settings),
+    settings,
     transactions: parsed.transactions,
     recurringExpenses: parsed.recurringExpenses,
+    ...(merchantMemory.length > 0 ? { merchantMemory } : {}),
   };
 }
 

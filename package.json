@@ -37,7 +37,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
-    "test": "tsc -p tests/tsconfig.domain.json && node --test tests/domain.test.cjs tests/ai-service.test.cjs tests/update-manifest.test.cjs",
+    "test": "tsc -p tests/tsconfig.domain.json && node --test tests/domain.test.cjs tests/auto-capture.test.cjs tests/ai-service.test.cjs tests/update-manifest.test.cjs",
     "check": "npm run typecheck && npm test",
     "build:web": "expo export --platform web",
     "android:keystore": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/new-android-keystore.ps1",
