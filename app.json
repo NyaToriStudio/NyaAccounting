@@ -3,7 +3,7 @@
     "name": "Nya 记账",
     "slug": "nya-accounting",
     "scheme": "nyaaccounting",
-    "version": "1.0.15",
+    "version": "2.0.0-beta.1",
     "extra": {
       "githubRepository": null
     },
@@ -19,14 +19,14 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "app.nya.accounting",
-      "buildNumber": "1000015",
+      "buildNumber": "1999901",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "用于选择消费截图并生成记账草稿。"
       }
     },
     "android": {
       "package": "app.nya.accounting",
-      "versionCode": 1000015,
+      "versionCode": 1999901,
       "permissions": [
         "REQUEST_INSTALL_PACKAGES"
       ],
