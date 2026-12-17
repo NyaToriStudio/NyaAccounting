@@ -21,11 +21,12 @@ import { Screen } from '../components/Screen';
 import { SearchField } from '../components/SearchField';
 import { TransactionRow } from '../components/TransactionRow';
 
-type RecordFilter = 'all' | TransactionKind;
+type RecordFilter = 'all' | 'needs_review' | TransactionKind;
 type CurrencyFilter = 'all' | 'default' | 'foreign' | `currency:${string}`;
 
 const filterOptions: Array<ChoiceOption<RecordFilter>> = [
   { value: 'all', label: '全部' },
+  { value: 'needs_review', label: '待复核' },
   { value: 'expense', label: '支出' },
   { value: 'refund', label: '退款' },
   { value: 'transfer', label: '转账' },
@@ -113,11 +114,24 @@ export function RecordsScreen({
     [dataset.recurringExpenses, dataset.settings, dataset.transactions, month, today],
   );
 
+  const needsReviewCount = useMemo(
+    () =>
+      dataset.transactions.filter(
+        (transaction) =>
+          transaction.date.startsWith(month) && transaction.needsReview === true,
+      ).length,
+    [dataset.transactions, month],
+  );
+
   const visibleTransactions = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
     return dataset.transactions
       .filter((transaction) => transaction.date.startsWith(month))
-      .filter((transaction) => filter === 'all' || transaction.kind === filter)
+      .filter((transaction) => {
+        if (filter === 'all') return true;
+        if (filter === 'needs_review') return transaction.needsReview === true;
+        return transaction.kind === filter;
+      })
       .filter((transaction) => {
         if (currencyFilter === 'all') return true;
         if (currencyFilter === 'default') {
@@ -175,6 +189,16 @@ export function RecordsScreen({
   const remainingMinor = budgetSummary.remainingMinor;
   const overBudget = remainingMinor < 0;
   const isCurrentMonth = month === currentMonth;
+  const totalDaysInMonth = budgetSummary.elapsedDays + budgetSummary.daysRemaining;
+  const elapsedRatio =
+    totalDaysInMonth > 0 ? budgetSummary.elapsedDays / totalDaysInMonth : 0;
+  const usedRatio = budgetSummary.usedRatio ?? 0;
+  const paceLabel =
+    usedRatio - elapsedRatio >= 0.1
+      ? '偏快'
+      : elapsedRatio - usedRatio >= 0.1
+        ? '偏慢'
+        : '平稳';
 
   const header = (
     <View style={styles.topBar}>
@@ -285,6 +309,15 @@ export function RecordsScreen({
               />
             ) : null}
           </View>
+          {isCurrentMonth && totalDaysInMonth > 0 && budgetSummary.elapsedDays > 0 ? (
+            <Text style={[styles.budgetNote, { color: theme.colors.onPrimaryContainer }]}>
+              本月已过 {Math.round(elapsedRatio * 100)}%，预算已用{' '}
+              {Math.round(usedRatio * 100)}% · 节奏{paceLabel}
+              {budgetSummary.projectedMonthEndMinor > 0
+                ? `（按当前速度预计月底 ${formatMoneyMinor(budgetSummary.projectedMonthEndMinor, currency)}）`
+                : ''}
+            </Text>
+          ) : null}
           {budgetSummary.recurringReservedMinor > 0 ? (
             <Text style={[styles.budgetNote, { color: theme.colors.onPrimaryContainer }]}>
               已为未入账的固定支出预留{' '}
@@ -309,6 +342,23 @@ export function RecordsScreen({
           />
         </View>
       )}
+
+      {needsReviewCount > 0 && filter !== 'needs_review' ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            setFilter('needs_review');
+            setSearchOpen(true);
+          }}
+          style={styles.block}
+        >
+          <InlineNotice
+            theme={theme}
+            tone="warning"
+            message={`${needsReviewCount} 笔自动记账待复核，点此筛选查看。`}
+          />
+        </Pressable>
+      ) : null}
 
       {budgetSummary.foreignCurrencyTransactionCount > 0 ||
       unconvertedForeignCurrencyCount > 0 ? (

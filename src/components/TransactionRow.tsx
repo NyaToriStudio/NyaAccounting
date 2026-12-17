@@ -86,7 +86,7 @@ export function TransactionRow({
       ? `≈ ${formatMoneyMinor(
           transaction.convertedAmountMinor,
           transaction.convertedCurrency,
-        )}`
+        )}${transaction.conversionSource === 'estimated' ? ' 估' : ''}`
       : null;
   const merchant =
     transaction.merchant || TRANSACTION_KIND_LABELS[transaction.kind];
@@ -151,27 +151,34 @@ export function TransactionRow({
             {convertedLabel}
           </Text>
         ) : null}
-        {!isConfirmed || transaction.kind !== 'expense' || isUnexpectedExpense ? (
+        {!isConfirmed ||
+        transaction.needsReview ||
+        transaction.kind !== 'expense' ||
+        isUnexpectedExpense ? (
           <Text
             style={[
               styles.kind,
               {
                 color:
-                  isUnexpectedExpense
+                  transaction.needsReview
                     ? theme.colors.warning
-                    : transaction.status === 'pending'
+                    : isUnexpectedExpense
                       ? theme.colors.warning
-                      : !isConfirmed
-                        ? theme.colors.danger
-                        : theme.colors.textMuted,
+                      : transaction.status === 'pending'
+                        ? theme.colors.warning
+                        : !isConfirmed
+                          ? theme.colors.danger
+                          : theme.colors.textMuted,
               },
             ]}
           >
             {!isConfirmed
               ? TRANSACTION_STATUS_LABELS[transaction.status]
-              : isUnexpectedExpense
-                ? '预期外支出'
-                : TRANSACTION_KIND_LABELS[transaction.kind]}
+              : transaction.needsReview
+                ? '待复核'
+                : isUnexpectedExpense
+                  ? '预期外支出'
+                  : TRANSACTION_KIND_LABELS[transaction.kind]}
           </Text>
         ) : null}
       </View>

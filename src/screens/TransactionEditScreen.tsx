@@ -335,6 +335,8 @@ export function TransactionEditScreen({
       convertedCurrency: _convertedCurrency,
       exchangeRate: _exchangeRate,
       conversionUpdatedAt: _conversionUpdatedAt,
+      conversionSource: _conversionSource,
+      needsReview: _needsReview,
       ...base
     } = transaction;
     const hasConversion =
@@ -343,6 +345,10 @@ export function TransactionEditScreen({
       convertedAmountMinor !== null &&
       convertedAmountMinor > 0 &&
       amountMinor > 0;
+    const conversionChanged =
+      hasConversion &&
+      (convertedAmountMinor !== transaction.convertedAmountMinor ||
+        defaultCurrency !== transaction.convertedCurrency);
     const hasFundingDetails =
       fundingType !== 'unknown' ||
       Boolean(issuer.trim() || fundingLabel.trim() || last4.trim());
@@ -356,7 +362,12 @@ export function TransactionEditScreen({
             convertedAmountMinor,
             convertedCurrency: defaultCurrency,
             exchangeRate: conversionRate ?? undefined,
-            conversionUpdatedAt: now,
+            conversionUpdatedAt: conversionChanged
+              ? now
+              : transaction.conversionUpdatedAt ?? now,
+            conversionSource: conversionChanged
+              ? 'manual'
+              : transaction.conversionSource ?? 'manual',
           }
         : {}),
       merchant: merchant.trim(),

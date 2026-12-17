@@ -70,6 +70,7 @@ function AppContent() {
     updateTransaction,
     removeTransaction,
     mutateDataset,
+    learnMerchantCategory,
   } = useAppStore();
   type AppRoute =
     | { type: 'tab'; tab: AppTab }
@@ -343,7 +344,20 @@ function AppContent() {
   };
 
   const saveTransaction = async (transaction: Transaction) => {
+    const previous = dataset.transactions.find((item) => item.id === transaction.id);
     await updateTransaction(transaction);
+    if (
+      previous &&
+      (previous.categoryId !== transaction.categoryId ||
+        previous.subcategoryId !== transaction.subcategoryId ||
+        previous.needsReview)
+    ) {
+      await learnMerchantCategory(
+        transaction.merchant,
+        transaction.categoryId,
+        transaction.subcategoryId,
+      ).catch(() => undefined);
+    }
     goBack();
   };
 
