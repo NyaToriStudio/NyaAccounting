@@ -7,7 +7,8 @@ const versionPath = resolve(root, 'VERSION');
 const appPath = resolve(root, 'app.json');
 const packagePath = resolve(root, 'package.json');
 const lockPath = resolve(root, 'package-lock.json');
-const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const supportedVersion =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d?))?$/;
 
 function readJSON(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
@@ -22,22 +23,31 @@ function sourceVersion() {
 }
 
 function parseVersion(version) {
-  const match = stableVersion.exec(version);
+  const match = supportedVersion.exec(version);
   if (!match) {
     throw new Error(
-      `Version must use stable MAJOR.MINOR.PATCH format; received ${JSON.stringify(version)}.`,
+      `Version must use MAJOR.MINOR.PATCH or MAJOR.MINOR.0-beta.N format; received ${JSON.stringify(version)}.`,
+    );
+  }
+  const beta = match[4] !== undefined ? Number(match[4]) : null;
+  const patch = Number(match[3]);
+  if (beta !== null && patch !== 0) {
+    throw new Error(
+      `Beta versions must use patch 0 (e.g. 2.0.0-beta.1) so versionCode stays monotonic; received ${JSON.stringify(version)}.`,
     );
   }
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
-    patch: Number(match[3]),
+    patch,
+    beta,
   };
 }
 
 function androidVersionCode(version) {
-  const { major, minor, patch } = parseVersion(version);
-  const code = major * 1_000_000 + minor * 1_000 + patch;
+  const { major, minor, patch, beta } = parseVersion(version);
+  const base = major * 1_000_000 + minor * 1_000 + patch;
+  const code = beta !== null ? base - 100 + beta : base;
   if (!Number.isSafeInteger(code) || code < 1 || code > 2_100_000_000) {
     throw new Error(`Version ${version} produces an invalid Android versionCode: ${code}.`);
   }

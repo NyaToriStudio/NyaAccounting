@@ -9,6 +9,9 @@ test('compares stable versions numerically', () => {
   assert.equal(manifest.compareVersions('1.10.0', '1.2.0'), 1);
   assert.equal(manifest.compareVersions('v1.2.0', '1.2.0'), 0);
   assert.equal(manifest.compareVersions('1.2.0', '1.2.1'), -1);
+  assert.equal(manifest.compareVersions('2.0.0-beta.1', '1.0.15'), 1);
+  assert.equal(manifest.compareVersions('2.0.0-beta.2', '2.0.0-beta.1'), 1);
+  assert.equal(manifest.compareVersions('2.0.0', '2.0.0-beta.1'), 1);
 });
 
 test('parses a GitHub release and selects its APK asset', () => {

@@ -18,9 +18,12 @@ export type ParsedVersion = {
   major: number;
   minor: number;
   patch: number;
+  beta?: number;
 };
 
 const versionPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const comparableVersionPattern =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d?))?$/;
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,9 +42,22 @@ export function parseVersion(value: string): ParsedVersion | null {
   };
 }
 
+function parseComparableVersion(value: string): ParsedVersion | null {
+  const match = comparableVersionPattern.exec(value.trim());
+  if (!match) {
+    return null;
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    ...(match[4] !== undefined ? { beta: Number(match[4]) } : {}),
+  };
+}
+
 export function compareVersions(left: string, right: string): number {
-  const leftVersion = parseVersion(left);
-  const rightVersion = parseVersion(right);
+  const leftVersion = parseComparableVersion(left);
+  const rightVersion = parseComparableVersion(right);
   if (!leftVersion || !rightVersion) {
     throw new Error('只能比较稳定的 MAJOR.MINOR.PATCH 版本。');
   }
@@ -50,7 +66,12 @@ export function compareVersions(left: string, right: string): number {
       return leftVersion[key] > rightVersion[key] ? 1 : -1;
     }
   }
-  return 0;
+  const leftBeta = leftVersion.beta;
+  const rightBeta = rightVersion.beta;
+  if (leftBeta === rightBeta) return 0;
+  if (leftBeta === undefined) return 1;
+  if (rightBeta === undefined) return -1;
+  return leftBeta > rightBeta ? 1 : -1;
 }
 
 export function isValidGitHubRepository(value: string): boolean {
