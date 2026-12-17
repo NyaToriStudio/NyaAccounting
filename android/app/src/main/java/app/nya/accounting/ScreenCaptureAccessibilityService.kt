@@ -9,6 +9,7 @@ import android.os.Looper
 import android.widget.Toast
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -58,7 +59,78 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-    // The service only uses the screenshot capability; no window content is read.
+    if (event == null) return
+    val pkg = event.packageName?.toString() ?: return
+    if (pkg != WECHAT_PACKAGE && pkg != ALIPAY_PACKAGE) return
+    if (!NotificationCaptureStore.isEnabled(this)) return
+    if (!NotificationCaptureStore.isAccessibilityAssistEnabled(this)) return
+    if (!NotificationCaptureStore.isPackageAllowed(this, pkg)) return
+
+    val root = rootInActiveWindow ?: return
+    val snippets = mutableListOf<String>()
+    try {
+      collectNodeTexts(root, snippets, 0)
+    } finally {
+      @Suppress("DEPRECATION")
+      root.recycle()
+    }
+    if (snippets.isEmpty()) return
+
+    val joined = snippets.joinToString("\n")
+    if (!PAYMENT_SUCCESS_PATTERN.containsMatchIn(joined)) return
+    val amountMatch = AMOUNT_PATTERN.find(joined) ?: return
+
+    val signature = "$pkg|${amountMatch.value}"
+    if (NotificationCaptureStore.shouldDebounceAccessibility(this, signature)) {
+      return
+    }
+
+    val title = if (pkg == WECHAT_PACKAGE) "微信支付成功页" else "支付宝支付成功页"
+    val body = snippets.take(12).joinToString("，").take(400)
+    val now = System.currentTimeMillis()
+    NotificationCaptureStore.enqueueEvent(
+      context = this,
+      source = "accessibility",
+      packageName = pkg,
+      title = title,
+      text = body,
+      postTimeMs = now,
+      notificationKey = "a11y:$signature",
+    )
+    NotificationCaptureStore.addDebugLog(
+      context = this,
+      source = "accessibility",
+      packageName = pkg,
+      title = title,
+      text = body,
+      status = "queued",
+      postTimeMs = now,
+    )
+    NotificationCaptureModule.emitEventsAvailable()
+  }
+
+  private fun collectNodeTexts(
+    node: AccessibilityNodeInfo?,
+    output: MutableList<String>,
+    depth: Int,
+  ) {
+    if (node == null || depth > MAX_A11Y_DEPTH || output.size >= MAX_A11Y_NODES) return
+    node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 80 }?.let { text ->
+      if (output.lastOrNull() != text) {
+        output.add(text)
+      }
+    }
+    val count = node.childCount
+    for (i in 0 until count) {
+      if (output.size >= MAX_A11Y_NODES) break
+      val child = node.getChild(i) ?: continue
+      try {
+        collectNodeTexts(child, output, depth + 1)
+      } finally {
+        @Suppress("DEPRECATION")
+        child.recycle()
+      }
+    }
   }
 
   override fun onInterrupt() = Unit
@@ -221,6 +293,12 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private const val SCREENSHOT_DELAY_MILLIS = 650L
     private const val RETRY_DELAY_MILLIS = 400L
     private const val MAX_SCREENSHOT_RETRIES = 2
+    private const val WECHAT_PACKAGE = "com.tencent.mm"
+    private const val ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
+    private const val MAX_A11Y_DEPTH = 14
+    private const val MAX_A11Y_NODES = 60
+    private val PAYMENT_SUCCESS_PATTERN = Regex("支付成功|付款成功")
+    private val AMOUNT_PATTERN = Regex("[¥￥]\\s*\\d+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})\\s*元")
 
     @Volatile
     var instance: ScreenCaptureAccessibilityService? = null

@@ -4,5 +4,6 @@ export * from './dataPortability';
 export * from './media';
 export * from './secureKey';
 export * from './nativeScreenCapture';
+export * from './nativeNotificationCapture';
 export * from './appUpdates';
 export * from './appInstallation';

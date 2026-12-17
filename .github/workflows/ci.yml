@@ -127,6 +127,12 @@ jobs:
             android/app/src/main/java/app/nya/accounting/MainApplication.kt \
             android/app/src/main/java/app/nya/accounting/AppUpdateModule.kt \
             android/app/src/main/java/app/nya/accounting/AppUpdatePackage.kt \
+            android/app/src/main/java/app/nya/accounting/NotificationCaptureActionReceiver.kt \
+            android/app/src/main/java/app/nya/accounting/NotificationCaptureModule.kt \
+            android/app/src/main/java/app/nya/accounting/NotificationCaptureNotification.kt \
+            android/app/src/main/java/app/nya/accounting/NotificationCapturePackage.kt \
+            android/app/src/main/java/app/nya/accounting/NotificationCaptureStore.kt \
+            android/app/src/main/java/app/nya/accounting/PaymentNotificationListenerService.kt \
             android/app/src/main/java/app/nya/accounting/ScreenCaptureAccessibilityService.kt \
             android/app/src/main/java/app/nya/accounting/ScreenCaptureActionReceiver.kt \
             android/app/src/main/java/app/nya/accounting/ScreenCaptureModule.kt \

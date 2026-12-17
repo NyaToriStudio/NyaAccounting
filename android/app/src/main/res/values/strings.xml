@@ -1,4 +1,4 @@
 <resources>
   <string name="app_name">Nya 记账</string>
-  <string name="accessibility_service_description">用于从通知栏截取当前页面并生成记账草稿，不读取页面文字或操作页面。</string>
+  <string name="accessibility_service_description">用于从通知栏截取当前页面生成记账草稿，并在开启自动记账时仅读取微信/支付宝支付成功页的金额与商户文字，不操作页面或上传数据。</string>
 </resources>
