@@ -1,19 +1,46 @@
-import { findAndMergeParsedEvent } from '../domain/autoMerge';
+import {
+  findAndMergeParsedEvent,
+  findSplitOrderMatch,
+  toEpochSeconds,
+} from '../domain/autoMerge';
 import { getCategoryDefinition } from '../domain/categories';
-import { findMerchantCategory } from '../domain/merchantMemory';
+import {
+  findMerchantCategory,
+  isPlaceholderMerchantName,
+} from '../domain/merchantMemory';
 import { formatMoneyMinor } from '../domain/money';
 import { paymentChannelLabel } from '../domain/paymentChannels';
 import { findRecurringExpenseMatch } from '../domain/recurring';
 import { getAutoCaptureSettings } from '../domain/settings';
+import { getTransactionLocalTime } from '../domain/transactions';
 import type {
+  CurrencyCode,
   DomainDataset,
   ParsedPaymentEvent,
+  PaymentChannel,
   Transaction,
+  TransactionKind,
 } from '../domain/types';
+
+export interface PaymentSuppression {
+  kind: TransactionKind;
+  amountMinor: number;
+  currency: CurrencyCode;
+  paymentChannel: PaymentChannel;
+  epochSec: number;
+  consumedBackend?: boolean;
+  consumedFrontend?: boolean;
+}
+
+const SUPPRESSION_TTL_SEC = 10 * 60;
+const SUPPRESSION_MATCH_WINDOW_SEC = 5 * 60;
+const RETRO_ROLLBACK_WINDOW_SEC = 3 * 60;
 
 export interface AutoCaptureBatchOptions {
   nowIso?: string;
   createId?: () => string;
+  /** Short-lived suppression tokens from recent non-expense events (e.g. fund DCA). */
+  suppressions?: readonly PaymentSuppression[];
   /** Optional converter used to estimate foreign currency amounts. */
   convertForeignMinor?: (
     amountMinor: number,
@@ -26,9 +53,13 @@ export interface AutoCaptureBatchResult {
   nextDataset: DomainDataset;
   changed: boolean;
   undoneIds: string[];
+  /** Auto-captured placeholder expenses retroactively removed (e.g. matched to a fund DCA notice). */
+  revertedIds: string[];
   created: Transaction[];
   updated: Transaction[];
   skippedEventIds: string[];
+  /** Updated active suppression tokens to carry across consecutive batches. */
+  suppressions: PaymentSuppression[];
 }
 
 function defaultCreateId(): string {
@@ -47,6 +78,17 @@ function hasFingerprint(
   );
 }
 
+function isCompatibleSuppressionChannel(
+  a: PaymentChannel,
+  b: PaymentChannel,
+): boolean {
+  if (a === b) return true;
+  return (
+    (a === 'bank_app' && (b === 'alipay' || b === 'wechat_pay')) ||
+    (b === 'bank_app' && (a === 'alipay' || a === 'wechat_pay'))
+  );
+}
+
 export function applyAutoCaptureBatch(
   current: DomainDataset,
   parsedEvents: readonly ParsedPaymentEvent[],
@@ -54,6 +96,7 @@ export function applyAutoCaptureBatch(
   options: AutoCaptureBatchOptions = {},
 ): AutoCaptureBatchResult {
   const nowIso = options.nowIso ?? new Date().toISOString();
+  const nowSec = Math.floor(Date.parse(nowIso) / 1000);
   const createId = options.createId ?? defaultCreateId;
   const autoSettings = getAutoCaptureSettings(current.settings);
   const defaultCurrency = current.settings.currency;
@@ -61,7 +104,12 @@ export function applyAutoCaptureBatch(
   const undoSet = new Set(pendingUndoIds.filter(Boolean));
   let transactions = [...current.transactions];
   const undoneIds: string[] = [];
+  const revertedIds: string[] = [];
   let changed = false;
+
+  const activeSuppressions: PaymentSuppression[] = (options.suppressions ?? [])
+    .filter((item) => Number.isFinite(item.epochSec) && nowSec - item.epochSec <= SUPPRESSION_TTL_SEC)
+    .map((item) => ({ ...item }));
 
   if (undoSet.size > 0) {
     transactions = transactions.filter((tx) => {
@@ -74,13 +122,87 @@ export function applyAutoCaptureBatch(
     });
   }
 
-  const created: Transaction[] = [];
+  let created: Transaction[] = [];
   const updated: Transaction[] = [];
   const skippedEventIds: string[] = [];
 
   for (const parsed of parsedEvents) {
-    // Only track real spending & refunds; skip internal transfers/repayments/investments.
+    const parsedSec = toEpochSeconds(parsed.date, parsed.time);
+
+    // Only track real spending & refunds; skip internal transfers/repayments/investments,
+    // and retroactively revert / forward-suppress matching companion placeholder deductions.
     if (parsed.kind !== 'expense' && parsed.kind !== 'refund') {
+      if (
+        parsed.kind === 'investment' ||
+        parsed.kind === 'transfer' ||
+        parsed.kind === 'repayment'
+      ) {
+        if (
+          parsed.isFundConfirmation &&
+          parsed.originalPurchaseDate &&
+          parsed.confirmedTotalMinor
+        ) {
+          // T+1/T+2 fund confirmation: revert a redacted same-day placeholder expense
+          // matching (confirmedAmount + fee).
+          const targetIdx = transactions.findIndex(
+            (tx) =>
+              tx.kind === 'expense' &&
+              tx.status === 'confirmed' &&
+              tx.autoCaptured &&
+              tx.paymentChannel === 'alipay' &&
+              tx.date === parsed.originalPurchaseDate &&
+              tx.amountMinor === parsed.confirmedTotalMinor &&
+              tx.currency === parsed.currency &&
+              isPlaceholderMerchantName(tx.merchant),
+          );
+          if (targetIdx !== -1) {
+            const [removed] = transactions.splice(targetIdx, 1);
+            revertedIds.push(removed.id);
+            created = created.filter((tx) => tx.id !== removed.id);
+            changed = true;
+          }
+        } else if (parsedSec !== null) {
+          // Backward rollback: e.g. Alipay "交易提醒" arrived 2-3s before "基金定投扣款成功".
+          let bestIdx = -1;
+          let bestDiff = Number.POSITIVE_INFINITY;
+          for (let i = 0; i < transactions.length; i += 1) {
+            const tx = transactions[i];
+            if (
+              tx.kind !== 'expense' ||
+              tx.status !== 'confirmed' ||
+              !tx.autoCaptured ||
+              tx.amountMinor !== parsed.amountMinor ||
+              tx.currency !== parsed.currency ||
+              !isPlaceholderMerchantName(tx.merchant) ||
+              !isCompatibleSuppressionChannel(tx.paymentChannel, parsed.paymentChannel)
+            ) {
+              continue;
+            }
+            const txSec = toEpochSeconds(tx.date, getTransactionLocalTime(tx));
+            if (txSec === null) continue;
+            const diff = Math.abs(parsedSec - txSec);
+            if (diff <= RETRO_ROLLBACK_WINDOW_SEC && diff < bestDiff) {
+              bestDiff = diff;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx !== -1) {
+            const [removed] = transactions.splice(bestIdx, 1);
+            revertedIds.push(removed.id);
+            created = created.filter((tx) => tx.id !== removed.id);
+            changed = true;
+          }
+
+          // Forward suppression: block delayed companion notices (e.g. MYbank notice 30s later).
+          activeSuppressions.push({
+            kind: parsed.kind,
+            amountMinor: parsed.amountMinor,
+            currency: parsed.currency,
+            paymentChannel: parsed.paymentChannel,
+            epochSec: parsedSec,
+          });
+        }
+      }
       skippedEventIds.push(parsed.eventId);
       continue;
     }
@@ -88,6 +210,36 @@ export function applyAutoCaptureBatch(
     if (hasFingerprint(transactions, parsed.fingerprint)) {
       skippedEventIds.push(parsed.eventId);
       continue;
+    }
+
+    // Check forward suppression tokens for companion placeholder/backend deductions.
+    if (
+      parsed.kind === 'expense' &&
+      !parsed.isEnrichmentOnly &&
+      parsedSec !== null &&
+      (parsed.role === 'backend' || isPlaceholderMerchantName(parsed.merchant))
+    ) {
+      const suppression = activeSuppressions.find((item) => {
+        if (
+          item.amountMinor !== parsed.amountMinor ||
+          item.currency !== parsed.currency ||
+          !isCompatibleSuppressionChannel(item.paymentChannel, parsed.paymentChannel) ||
+          Math.abs(parsedSec - item.epochSec) > SUPPRESSION_MATCH_WINDOW_SEC
+        ) {
+          return false;
+        }
+        if (parsed.role === 'backend') return !item.consumedBackend;
+        return !item.consumedFrontend;
+      });
+      if (suppression) {
+        if (parsed.role === 'backend') {
+          suppression.consumedBackend = true;
+        } else {
+          suppression.consumedFrontend = true;
+        }
+        skippedEventIds.push(parsed.eventId);
+        continue;
+      }
     }
 
     const merged = findAndMergeParsedEvent(parsed, transactions, nowIso, {
@@ -126,6 +278,40 @@ export function applyAutoCaptureBatch(
       updated.push(mergedTx);
       changed = true;
       continue;
+    }
+
+    // Bill detail captures only enrich existing records; never create a new transaction.
+    if (parsed.isEnrichmentOnly) {
+      skippedEventIds.push(parsed.eventId);
+      continue;
+    }
+
+    // Check N:1 split-order match (e.g. 0.10 + 57.44 sub-orders vs 57.54 combined total).
+    const splitMatch = findSplitOrderMatch(parsed, transactions, nowIso);
+    if (splitMatch?.type === 'absorb_total_into_subs') {
+      for (const entry of splitMatch.updatedSubs) {
+        transactions[entry.index] = entry.updated;
+        updated.push(entry.updated);
+      }
+      skippedEventIds.push(parsed.eventId);
+      changed = true;
+      continue;
+    }
+    let inheritedFunding = parsed.fundingInstrument;
+    let inheritedFingerprint: string | undefined;
+    if (splitMatch?.type === 'replace_total_with_subs') {
+      for (const entry of splitMatch.updatedSubs) {
+        transactions[entry.index] = entry.updated;
+        updated.push(entry.updated);
+      }
+      const [removedTotal] = transactions.splice(splitMatch.totalIndex, 1);
+      if (removedTotal) {
+        revertedIds.push(removedTotal.id);
+        created = created.filter((tx) => tx.id !== removedTotal.id);
+      }
+      inheritedFunding = parsed.fundingInstrument ?? splitMatch.totalFunding;
+      inheritedFingerprint = splitMatch.totalFingerprint;
+      changed = true;
     }
 
     const estimatedConversion =
@@ -180,13 +366,14 @@ export function applyAutoCaptureBatch(
       categoryId,
       ...(subcategoryId ? { subcategoryId } : {}),
       paymentChannel: parsed.paymentChannel,
-      ...(parsed.fundingInstrument
-        ? { fundingInstrument: parsed.fundingInstrument }
-        : {}),
+      ...(inheritedFunding ? { fundingInstrument: inheritedFunding } : {}),
       ...(recurringMatch ? { recurringExpenseId: recurringMatch.id } : {}),
       tags: [],
       source: parsed.source,
       sourceFingerprint: parsed.fingerprint,
+      ...(inheritedFingerprint
+        ? { mergedSourceFingerprints: [inheritedFingerprint] }
+        : {}),
       autoCaptured: true,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -232,9 +419,13 @@ export function applyAutoCaptureBatch(
     nextDataset: changed ? { ...current, transactions } : current,
     changed,
     undoneIds,
+    revertedIds,
     created,
     updated,
     skippedEventIds,
+    suppressions: activeSuppressions.filter(
+      (item) => nowSec - item.epochSec <= SUPPRESSION_TTL_SEC && (!item.consumedBackend || !item.consumedFrontend),
+    ),
   };
 }
 

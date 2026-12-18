@@ -422,6 +422,15 @@ export interface ParsedPaymentEvent {
   fundingInstrument?: FundingInstrument;
   thirdPartyChannelHint?: PaymentChannel;
   isSettlementNotice?: boolean;
+  /** True for bill detail captures that should enrich existing rows but never create new ones. */
+  isEnrichmentOnly?: boolean;
+  /** True for generic redacted deductions (e.g. Alipay "交易提醒：你有一笔XX元的支出"). */
+  isGenericDeduction?: boolean;
+  /** True for T+1/T+2 fund confirmation notices carrying original purchase date and fee. */
+  isFundConfirmation?: boolean;
+  originalPurchaseDate?: LocalDate;
+  /** Original deduction amount including fee (e.g. confirmed 19.98 + fee 0.02 = 20.00). */
+  confirmedTotalMinor?: number;
   confidence: number;
   fingerprint: string;
   parserId: string;

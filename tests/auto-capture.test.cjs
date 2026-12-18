@@ -418,3 +418,274 @@ describe('parseAppDeepLink', () => {
     assert.equal(domain.parseAppDeepLink('nyaaccounting://capture-text?text='), null);
   });
 });
+
+describe('real-world Alipay / MYbank / fund DCA regressions', () => {
+  test('parses embedded MYbank notice inside Alipay and merges with delayed 30s notification', () => {
+    const t0 = Date.parse('2026-12-18T16:17:53+08:00');
+    const alipay = domain.parsePaymentEvent({
+      id: 'rw1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔13.00元的支出，点此查看详情。',
+      postTimeMs: t0,
+    });
+    const mybank = domain.parsePaymentEvent({
+      id: 'rw2',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '网商银行交易提醒',
+      text: '支付宝支付 13.00元',
+      postTimeMs: t0 + 31_000,
+    });
+    assert.ok(alipay && mybank);
+    assert.equal(mybank.role, 'backend');
+    assert.equal(mybank.paymentChannel, 'alipay');
+    assert.equal(mybank.fundingInstrument?.issuer, '网商银行');
+    assert.equal(mybank.amountMinor, 1300);
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [alipay, mybank], [], {
+      nowIso: new Date(t0 + 32_000).toISOString(),
+    });
+    assert.equal(res.nextDataset.transactions.length, 1);
+    assert.equal(res.nextDataset.transactions[0].amountMinor, 1300);
+    assert.equal(res.nextDataset.transactions[0].fundingInstrument?.issuer, '网商银行');
+  });
+
+  test('absorbs N:1 split-order combined MYbank total (0.10 + 57.44 = 57.54) without 3rd entry', () => {
+    const t0 = Date.parse('2026-12-18T18:55:12+08:00');
+    const sub1 = domain.parsePaymentEvent({
+      id: 'sp1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔0.10元的支出，点击领取2个支付宝积分。',
+      postTimeMs: t0,
+    });
+    const sub2 = domain.parsePaymentEvent({
+      id: 'sp2',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔57.44元的支出，点击领取4个支付宝积分。',
+      postTimeMs: t0,
+    });
+    const total = domain.parsePaymentEvent({
+      id: 'sp3',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '网商银行交易提醒',
+      text: '支付宝支付 57.54元',
+      postTimeMs: t0 + 33_000,
+    });
+    assert.ok(sub1 && sub2 && total);
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [sub1, sub2, total], [], {
+      nowIso: new Date(t0 + 34_000).toISOString(),
+    });
+    assert.equal(res.nextDataset.transactions.length, 2);
+    const amounts = res.nextDataset.transactions.map((t) => t.amountMinor).sort((a, b) => a - b);
+    assert.deepEqual(amounts, [10, 5744]);
+    assert.ok(res.nextDataset.transactions.every((t) => t.fundingInstrument?.issuer === '网商银行'));
+  });
+
+  test('extracts real merchant from Alipay accessibility success page and rejects home screen', () => {
+    const t0 = Date.parse('2026-12-18T11:57:29+08:00');
+    const shortA11y = domain.parsePaymentEvent({
+      id: 'ac1',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝支付成功页',
+      text: '支付成功，回首页，中味餐饮，¥24.00，完成',
+      postTimeMs: t0,
+    });
+    const richA11y = domain.parsePaymentEvent({
+      id: 'ac2',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝支付成功页',
+      text: '支付成功，回首页，¥，24.00，中味餐饮，¥24.00，付款方式，网商银行储蓄卡(4695)，完成，翻译本页',
+      postTimeMs: t0 + 2_000,
+    });
+    const homeScreen = domain.parsePaymentEvent({
+      id: 'ac3',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝支付成功页',
+      text: '松开刷新，广州，阴13℃，codex，扫一扫，收付款，出行，卡包，转账，余利宝，基金',
+      postTimeMs: t0 + 10_000,
+    });
+    assert.ok(shortA11y && richA11y);
+    assert.equal(shortA11y.merchant, '中味餐饮');
+    assert.equal(richA11y.merchant, '中味餐饮');
+    assert.equal(richA11y.fundingInstrument?.last4, '4695');
+    assert.equal(homeScreen, null);
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [shortA11y, richA11y], [], {
+      nowIso: new Date(t0 + 5_000).toISOString(),
+    });
+    assert.equal(res.nextDataset.transactions.length, 1);
+    assert.equal(res.nextDataset.transactions[0].merchant, '中味餐饮');
+    assert.equal(res.nextDataset.transactions[0].fundingInstrument?.last4, '4695');
+  });
+
+  test('enriches placeholder transaction from bill detail page without creating new row', () => {
+    const t0 = Date.parse('2026-12-18T16:17:53+08:00');
+    const generic = domain.parsePaymentEvent({
+      id: 'bd1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔13.00元的支出，点此查看详情。',
+      postTimeMs: t0,
+    });
+    const detail = domain.parsePaymentEvent({
+      id: 'bd2',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝账单详情页',
+      text: '账单详情，-13.00，交易成功，商户全称，广州瑞幸咖啡有限公司，商品说明，生椰拿铁，付款方式，网商银行储蓄卡(4695)',
+      postTimeMs: t0 + 60_000,
+    });
+    const unmatchedDetail = domain.parsePaymentEvent({
+      id: 'bd3',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝账单详情页',
+      text: '账单详情，-99.00，交易成功，商户全称，老账单商户',
+      postTimeMs: t0 + 120_000,
+    });
+    assert.ok(generic && detail && unmatchedDetail);
+    assert.equal(detail.isEnrichmentOnly, true);
+
+    const res = pipeline.applyAutoCaptureBatch(
+      makeDataset(),
+      [generic, detail, unmatchedDetail],
+      [],
+      { nowIso: new Date(t0 + 130_000).toISOString() },
+    );
+    assert.equal(res.nextDataset.transactions.length, 1);
+    assert.equal(res.nextDataset.transactions[0].merchant, '广州瑞幸咖啡有限公司');
+    assert.equal(res.nextDataset.transactions[0].description, '生椰拿铁');
+  });
+
+  test('retroactively reverts 交易提醒 and suppresses delayed MYbank notice for fund DCA', () => {
+    const t0 = Date.parse('2026-12-18T11:34:43+08:00');
+    const deduction = domain.parsePaymentEvent({
+      id: 'fd1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔20.00元的支出，点此查看详情。',
+      postTimeMs: t0,
+    });
+    const dca = domain.parsePaymentEvent({
+      id: 'fd2',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '基金定投扣款成功消息通知',
+      text: '你的基金华安国际龙头(DAX)ETF联接(QDII)A定投成功，定投金额为20.00元，定投受理结果预计将于2026-12-2...',
+      postTimeMs: t0 + 3_000,
+    });
+    const mybank = domain.parsePaymentEvent({
+      id: 'fd3',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '网商银行交易提醒',
+      text: '支付宝支付 20.00元',
+      postTimeMs: t0 + 30_000,
+    });
+    assert.ok(deduction && dca && mybank);
+    assert.equal(dca.kind, 'investment');
+
+    // Simulate separate consecutive batches (as happens when JS is alive).
+    const b1 = pipeline.applyAutoCaptureBatch(makeDataset(), [deduction], [], {
+      nowIso: new Date(t0 + 1_000).toISOString(),
+    });
+    assert.equal(b1.nextDataset.transactions.length, 1);
+
+    const b2 = pipeline.applyAutoCaptureBatch(b1.nextDataset, [dca], [], {
+      nowIso: new Date(t0 + 4_000).toISOString(),
+      suppressions: b1.suppressions,
+    });
+    assert.equal(b2.nextDataset.transactions.length, 0);
+    assert.equal(b2.revertedIds.length, 1);
+
+    const b3 = pipeline.applyAutoCaptureBatch(b2.nextDataset, [mybank], [], {
+      nowIso: new Date(t0 + 31_000).toISOString(),
+      suppressions: b2.suppressions,
+    });
+    assert.equal(b3.nextDataset.transactions.length, 0);
+  });
+
+  test('reverts earlier redacted fund DCA expense using T+2 confirmation notice (amount + fee)', () => {
+    const buyTime = Date.parse('2026-12-16T11:06:45+08:00');
+    const confirmTime = Date.parse('2026-12-18T12:06:26+08:00');
+    const deduction = domain.parsePaymentEvent({
+      id: 'fc1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔20.00元的支出，点此查看详情。',
+      postTimeMs: buyTime,
+    });
+    const confirm = domain.parsePaymentEvent({
+      id: 'fc2',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '基金申购确认成功通知',
+      text: '你于2026-12-16买入华安国际龙头(DAX)ETF联接(QDII)A基金已确认成功，确认金额19.98元，手续费0.02元查...',
+      postTimeMs: confirmTime,
+    });
+    assert.ok(deduction && confirm);
+    assert.equal(confirm.kind, 'investment');
+    assert.equal(confirm.isFundConfirmation, true);
+    assert.equal(confirm.originalPurchaseDate, '2026-12-16');
+    assert.equal(confirm.confirmedTotalMinor, 2000);
+
+    const b1 = pipeline.applyAutoCaptureBatch(makeDataset(), [deduction], [], {
+      nowIso: new Date(buyTime + 1_000).toISOString(),
+    });
+    assert.equal(b1.nextDataset.transactions.length, 1);
+
+    const b2 = pipeline.applyAutoCaptureBatch(b1.nextDataset, [confirm], [], {
+      nowIso: new Date(confirmTime + 1_000).toISOString(),
+    });
+    assert.equal(b2.nextDataset.transactions.length, 0);
+    assert.equal(b2.revertedIds.length, 1);
+  });
+
+  test('blocks spam/redacted notifications from AI fallback while allowing unknown real payments', () => {
+    const spamCases = [
+      { title: '8克能量快成熟了', text: '快来收我' },
+      { title: '蚂蚁庄园的小鸡正等你喂食', text: '你的小鸡刚吃完饲料' },
+      { title: '芝麻粒限时奖励提醒', text: '10粒晚间芝麻粒已送达' },
+      { title: '自选资金流向提醒', text: '您的自选股宝钢股份' },
+      { title: '支付宝', text: '已隐藏敏感通知内容' },
+      { title: '总资产收益更新提醒', text: '总资产理财收益已更新，立即查看' },
+    ];
+    for (const item of spamCases) {
+      assert.equal(
+        domain.shouldTryAiFallback({
+          source: 'notification',
+          packageName: 'com.eg.android.AlipayGphone',
+          title: item.title,
+          text: item.text,
+        }),
+        false,
+        `expected spam "${item.title}" to skip AI fallback`,
+      );
+    }
+
+    // Genuine bank/payment notice with an amount still passes shouldTryAiFallback
+    assert.equal(
+      domain.shouldTryAiFallback({
+        source: 'notification',
+        packageName: 'cmb.pb',
+        title: '招商银行',
+        text: '您有一笔境外商户预授权 88.50 元',
+      }),
+      true,
+    );
+  });
+});

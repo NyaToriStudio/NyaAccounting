@@ -2,8 +2,9 @@ import { formatLocalDate } from '../domain/date';
 import { isPlaceholderMerchantName } from '../domain/merchantMemory';
 import {
   computeEventFingerprint,
-  isLikelyPaymentNotification,
+  inferEventRole,
   maskSensitivePaymentText,
+  shouldTryAiFallback,
 } from '../domain/notificationParser';
 import type {
   AppSettings,
@@ -23,7 +24,7 @@ export async function parsePaymentEventWithAiFallback(
   event: CapturedPaymentEvent,
   settings: AppSettings,
 ): Promise<ParsedPaymentEvent | null> {
-  if (!settings.ai.enabled || !isLikelyPaymentNotification(event)) {
+  if (!settings.ai.enabled || !shouldTryAiFallback(event, settings.currency)) {
     return null;
   }
   const apiKey = await getApiKey().catch(() => null);
@@ -76,7 +77,7 @@ export async function parsePaymentEventWithAiFallback(
     return {
       eventId: event.id,
       source: event.source,
-      role: 'unknown',
+      role: inferEventRole(event),
       kind: draft.kind,
       amountMinor: draft.amountMinor,
       currency: draft.currency,

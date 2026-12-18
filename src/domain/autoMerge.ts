@@ -8,7 +8,11 @@ import type {
 } from './types';
 
 const SAME_CURRENCY_EXPENSE_WINDOW_SEC = 5 * 60;
-const SAME_CHANNEL_ASSIST_WINDOW_SEC = 2 * 60;
+const SAME_CHANNEL_ASSIST_WINDOW_SEC = 10 * 60;
+const GENERIC_BANK_CROSS_CHANNEL_WINDOW_SEC = 3 * 60;
+const SPLIT_ORDER_WINDOW_SEC = 3 * 60;
+const ENRICHMENT_PLACEHOLDER_WINDOW_SEC = 24 * 60 * 60;
+const ENRICHMENT_CONCRETE_WINDOW_SEC = 10 * 60;
 const CROSS_CURRENCY_EXPENSE_WINDOW_SEC = 10 * 60;
 const REFUND_MERGE_WINDOW_SEC = 5 * 24 * 60 * 60;
 const SETTLEMENT_WINDOW_SEC = 5 * 24 * 60 * 60;
@@ -16,7 +20,7 @@ const SETTLEMENT_WINDOW_SEC = 5 * 24 * 60 * 60;
 const CROSS_CURRENCY_TOLERANCE = 0.05;
 const SETTLEMENT_TOLERANCE = 0.03;
 
-function toEpochSeconds(date: string, time?: string): number | null {
+export function toEpochSeconds(date: string, time?: string): number | null {
   const safeTime = time && /^\d{2}:\d{2}(:\d{2})?$/.test(time)
     ? time.length === 5
       ? `${time}:00`
@@ -81,6 +85,17 @@ function hasThirdPartyOverlap(
     return true;
   }
   return false;
+}
+
+function hasConflictingCard(
+  existing: FundingInstrument | undefined,
+  incoming: FundingInstrument | undefined,
+): boolean {
+  return Boolean(
+    existing?.last4 &&
+      incoming?.last4 &&
+      existing.last4 !== incoming.last4,
+  );
 }
 
 function mergeFundingInstruments(
@@ -255,8 +270,46 @@ export function findAndMergeParsedEvent(
 
     const channelOverlap = hasThirdPartyOverlap(parsed, existing);
 
+    // 0. Enrichment-only capture (e.g. bill detail page): only update existing record.
+    if (parsed.isEnrichmentOnly) {
+      if (
+        sameAmount &&
+        (channelOverlap || existing.paymentChannel === parsed.paymentChannel) &&
+        !hasConflictingCard(existing.fundingInstrument, parsed.fundingInstrument)
+      ) {
+        const windowSec = isPlaceholderMerchantName(existing.merchant)
+          ? ENRICHMENT_PLACEHOLDER_WINDOW_SEC
+          : ENRICHMENT_CONCRETE_WINDOW_SEC;
+        if (diffSec <= windowSec) {
+          return {
+            index,
+            updated: {
+              ...existing,
+              merchant: pickBetterMerchant(
+                existing.merchant,
+                parsed.merchant,
+                parsed.isPlaceholderMerchant,
+              ),
+              ...(parsed.description
+                ? { description: parsed.description }
+                : existing.description
+                  ? { description: existing.description }
+                  : {}),
+              fundingInstrument: mergeFundingInstruments(
+                existing.fundingInstrument,
+                parsed.fundingInstrument,
+              ),
+              mergedSourceFingerprints: appendFingerprint(existing, parsed.fingerprint),
+              updatedAt: nowIso,
+            },
+          };
+        }
+      }
+      continue;
+    }
+
     // 2. Same-currency merge (frontend <-> backend, accessibility <-> notification, or refund cross-day)
-    if (sameAmount) {
+    if (sameAmount && !hasConflictingCard(existing.fundingInstrument, parsed.fundingInstrument)) {
       const isAssistPair =
         existing.paymentChannel === parsed.paymentChannel &&
         existing.source !== parsed.source &&
@@ -267,16 +320,36 @@ export function findAndMergeParsedEvent(
           (parsed.role === 'frontend' &&
             (existing.paymentChannel === 'bank_app' ||
               existing.paymentChannel === parsed.paymentChannel ||
+              isPlaceholderMerchantName(existing.merchant))) ||
+          (parsed.role === 'unknown' &&
+            existing.source !== 'manual' &&
+            (existing.paymentChannel === parsed.paymentChannel ||
+              existing.paymentChannel === 'bank_app' ||
               isPlaceholderMerchantName(existing.merchant))));
+      // Also merge a generic bank deduction (no explicit "支付宝/微信" keyword in text)
+      // with a very recent frontend wallet expense of the exact same amount.
+      const isGenericBankPair =
+        parsed.kind === 'expense' &&
+        existing.source !== 'manual' &&
+        ((parsed.role === 'backend' &&
+          parsed.paymentChannel === 'bank_app' &&
+          (existing.paymentChannel === 'alipay' || existing.paymentChannel === 'wechat_pay')) ||
+          (parsed.role === 'frontend' &&
+            (parsed.paymentChannel === 'alipay' || parsed.paymentChannel === 'wechat_pay') &&
+            existing.paymentChannel === 'bank_app'));
 
       const allowedWindow =
         parsed.kind === 'refund'
           ? REFUND_MERGE_WINDOW_SEC
-          : isAssistPair
-            ? SAME_CHANNEL_ASSIST_WINDOW_SEC
-            : SAME_CURRENCY_EXPENSE_WINDOW_SEC;
+          : isAssistPair && isCrossChannel
+            ? Math.max(SAME_CHANNEL_ASSIST_WINDOW_SEC, SAME_CURRENCY_EXPENSE_WINDOW_SEC)
+            : isAssistPair
+              ? SAME_CHANNEL_ASSIST_WINDOW_SEC
+              : isCrossChannel
+                ? SAME_CURRENCY_EXPENSE_WINDOW_SEC
+                : GENERIC_BANK_CROSS_CHANNEL_WINDOW_SEC;
 
-      if ((isAssistPair || isCrossChannel) && diffSec <= allowedWindow) {
+      if ((isAssistPair || isCrossChannel || isGenericBankPair) && diffSec <= allowedWindow) {
         const paymentChannel =
           parsed.role === 'frontend' && parsed.paymentChannel !== 'unknown'
             ? parsed.paymentChannel
@@ -397,6 +470,187 @@ export function findAndMergeParsedEvent(
             },
           };
         }
+      }
+    }
+  }
+
+  return null;
+}
+
+export type SplitOrderMatch =
+  | {
+      type: 'absorb_total_into_subs';
+      updatedSubs: Array<{ index: number; updated: Transaction }>;
+    }
+  | {
+      type: 'replace_total_with_subs';
+      totalIndex: number;
+      updatedSubs: Array<{ index: number; updated: Transaction }>;
+      totalFunding?: FundingInstrument;
+      totalFingerprint: string;
+    };
+
+function findSubsetSummingTo(
+  candidates: Array<{ index: number; amountMinor: number }>,
+  targetMinor: number,
+  minSize: number,
+  maxSize: number,
+): number[] | null {
+  const chosen: number[] = [];
+  function dfs(start: number, remaining: number): boolean {
+    if (remaining === 0 && chosen.length >= minSize) {
+      return true;
+    }
+    if (remaining <= 0 || chosen.length >= maxSize) {
+      return false;
+    }
+    for (let i = start; i < candidates.length; i += 1) {
+      const item = candidates[i];
+      if (item.amountMinor > remaining) continue;
+      chosen.push(item.index);
+      if (dfs(i + 1, remaining - item.amountMinor)) {
+        return true;
+      }
+      chosen.pop();
+    }
+    return false;
+  }
+  return dfs(0, targetMinor) ? [...chosen] : null;
+}
+
+/**
+ * Matches N:1 split-order / combined-checkout payments (e.g. Alipay sends two sub-orders
+ * 0.10 + 57.44, and 30s later MYbank sends one combined 57.54 notice) so the ledger
+ * does not double-count all 3 entries.
+ */
+export function findSplitOrderMatch(
+  parsed: ParsedPaymentEvent,
+  transactions: readonly Transaction[],
+  nowIso: string,
+): SplitOrderMatch | null {
+  if (parsed.kind !== 'expense' || parsed.isEnrichmentOnly) {
+    return null;
+  }
+  const parsedSec = toEpochSeconds(parsed.date, parsed.time);
+  if (parsedSec === null) {
+    return null;
+  }
+
+  // Case 1: Backend combined total arrives after 2..5 sub-orders.
+  if (parsed.role === 'backend' || parsed.parserId === 'alipay_mybank_notice') {
+    const candidates: Array<{ index: number; amountMinor: number }> = [];
+    for (let i = 0; i < transactions.length && candidates.length < 8; i += 1) {
+      const tx = transactions[i];
+      if (
+        tx.kind !== 'expense' ||
+        tx.status !== 'confirmed' ||
+        !tx.autoCaptured ||
+        tx.currency !== parsed.currency ||
+        tx.amountMinor >= parsed.amountMinor ||
+        tx.amountMinor <= 0
+      ) {
+        continue;
+      }
+      const txSec = toEpochSeconds(tx.date, getTransactionLocalTime(tx));
+      if (txSec === null || Math.abs(parsedSec - txSec) > SPLIT_ORDER_WINDOW_SEC) {
+        continue;
+      }
+      const compatible =
+        hasThirdPartyOverlap(parsed, tx) ||
+        tx.paymentChannel === 'alipay' ||
+        tx.paymentChannel === 'wechat_pay';
+      if (!compatible || hasConflictingCard(tx.fundingInstrument, parsed.fundingInstrument)) {
+        continue;
+      }
+      candidates.push({ index: i, amountMinor: tx.amountMinor });
+    }
+    const matchedIndices = findSubsetSummingTo(candidates, parsed.amountMinor, 2, 5);
+    if (matchedIndices) {
+      return {
+        type: 'absorb_total_into_subs',
+        updatedSubs: matchedIndices.map((idx) => {
+          const tx = transactions[idx];
+          return {
+            index: idx,
+            updated: {
+              ...tx,
+              fundingInstrument: mergeFundingInstruments(
+                tx.fundingInstrument,
+                parsed.fundingInstrument,
+              ),
+              mergedSourceFingerprints: appendFingerprint(tx, parsed.fingerprint),
+              updatedAt: nowIso,
+            },
+          };
+        }),
+      };
+    }
+  }
+
+  // Case 2: Frontend sub-order arrives and completes a sum matching an earlier placeholder total.
+  if (parsed.role === 'frontend') {
+    for (let totalIdx = 0; totalIdx < transactions.length; totalIdx += 1) {
+      const totalTx = transactions[totalIdx];
+      if (
+        totalTx.kind !== 'expense' ||
+        totalTx.status !== 'confirmed' ||
+        !totalTx.autoCaptured ||
+        totalTx.currency !== parsed.currency ||
+        totalTx.amountMinor <= parsed.amountMinor ||
+        !isPlaceholderMerchantName(totalTx.merchant)
+      ) {
+        continue;
+      }
+      const totalSec = toEpochSeconds(totalTx.date, getTransactionLocalTime(totalTx));
+      if (totalSec === null || Math.abs(parsedSec - totalSec) > SPLIT_ORDER_WINDOW_SEC) {
+        continue;
+      }
+      const remaining = totalTx.amountMinor - parsed.amountMinor;
+      const otherSubs: Array<{ index: number; amountMinor: number }> = [];
+      for (let i = 0; i < transactions.length && otherSubs.length < 8; i += 1) {
+        if (i === totalIdx) continue;
+        const tx = transactions[i];
+        if (
+          tx.kind !== 'expense' ||
+          tx.status !== 'confirmed' ||
+          !tx.autoCaptured ||
+          tx.currency !== parsed.currency ||
+          tx.paymentChannel !== parsed.paymentChannel ||
+          tx.amountMinor <= 0 ||
+          tx.amountMinor > remaining
+        ) {
+          continue;
+        }
+        const txSec = toEpochSeconds(tx.date, getTransactionLocalTime(tx));
+        if (txSec === null || Math.abs(totalSec - txSec) > SPLIT_ORDER_WINDOW_SEC) {
+          continue;
+        }
+        otherSubs.push({ index: i, amountMinor: tx.amountMinor });
+      }
+      const matchedOthers = findSubsetSummingTo(otherSubs, remaining, 1, 4);
+      if (matchedOthers) {
+        const totalFingerprint = totalTx.sourceFingerprint ?? `split_${totalTx.id}`;
+        return {
+          type: 'replace_total_with_subs',
+          totalIndex: totalIdx,
+          totalFunding: totalTx.fundingInstrument,
+          totalFingerprint,
+          updatedSubs: matchedOthers.map((idx) => {
+            const tx = transactions[idx];
+            return {
+              index: idx,
+              updated: {
+                ...tx,
+                fundingInstrument: mergeFundingInstruments(
+                  tx.fundingInstrument,
+                  totalTx.fundingInstrument,
+                ),
+                mergedSourceFingerprints: appendFingerprint(tx, totalFingerprint),
+                updatedAt: nowIso,
+              },
+            };
+          }),
+        };
       }
     }
   }

@@ -24,7 +24,10 @@ import {
   type ParsedPaymentEvent,
 } from './src/domain/types';
 import { parseAppDeepLink } from './src/domain/deepLink';
-import { parsePaymentEvent } from './src/domain/notificationParser';
+import {
+  parsePaymentEvent,
+  shouldTryAiFallback,
+} from './src/domain/notificationParser';
 import { getAutoCaptureSettings } from './src/domain/settings';
 import { AutoCaptureSettingsScreen } from './src/screens/AutoCaptureSettingsScreen';
 import { CaptureScreen, type CaptureEntryMode } from './src/screens/CaptureScreen';
@@ -42,6 +45,7 @@ import {
   ackPendingAutoCaptureUndos,
   ackPendingPaymentEvents,
   applyAutoCaptureBatch,
+  type PaymentSuppression,
   applyExpoUpdate,
   cancelQueuedAutoCaptureHint,
   checkForAppUpdates,
@@ -107,6 +111,7 @@ function AppContent() {
   const currentRoute = routes[routes.length - 1];
 
   const drainingAutoCaptureRef = useRef(false);
+  const recentSuppressionsRef = useRef<PaymentSuppression[]>([]);
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
 
@@ -142,7 +147,8 @@ function AppContent() {
           !result &&
           autoSettings.aiFallbackEnabled &&
           currentSettings.ai.enabled &&
-          aiFallbackCount < 5
+          aiFallbackCount < 5 &&
+          shouldTryAiFallback(event, defaultCurrency)
         ) {
           aiFallbackCount += 1;
           result = await parsePaymentEventWithAiFallback(event, currentSettings);
@@ -164,11 +170,13 @@ function AppContent() {
       let snapshotForNotification = datasetRef.current;
       await mutateDataset((current) => {
         const batch = applyAutoCaptureBatch(current, parsed, undoIds, {
+          suppressions: recentSuppressionsRef.current,
           convertForeignMinor: rateSnapshot
             ? (amountMinor, fromCurrency, toCurrency) =>
                 convertAmountMinor(amountMinor, fromCurrency, toCurrency, rateSnapshot)
             : undefined,
         });
+        recentSuppressionsRef.current = batch.suppressions;
         createdTransactions = batch.created;
         snapshotForNotification = batch.nextDataset;
         return batch.nextDataset;
@@ -201,7 +209,12 @@ function AppContent() {
       const autoSettings = getAutoCaptureSettings(currentSettings);
       const defaultCurrency = currentSettings.currency;
       let parsed = parsePaymentEvent(event, defaultCurrency);
-      if (!parsed && autoSettings.aiFallbackEnabled && currentSettings.ai.enabled) {
+      if (
+        !parsed &&
+        autoSettings.aiFallbackEnabled &&
+        currentSettings.ai.enabled &&
+        shouldTryAiFallback(event, defaultCurrency)
+      ) {
         parsed = await parsePaymentEventWithAiFallback(event, currentSettings);
       }
       if (!parsed) {
@@ -218,11 +231,13 @@ function AppContent() {
       let snapshot = datasetRef.current;
       await mutateDataset((current) => {
         const batch = applyAutoCaptureBatch(current, [parsed], [], {
+          suppressions: recentSuppressionsRef.current,
           convertForeignMinor: rateSnapshot
             ? (amountMinor, fromCurrency, toCurrency) =>
                 convertAmountMinor(amountMinor, fromCurrency, toCurrency, rateSnapshot)
             : undefined,
         });
+        recentSuppressionsRef.current = batch.suppressions;
         created = batch.created;
         snapshot = batch.nextDataset;
         return batch.nextDataset;

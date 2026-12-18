@@ -22,12 +22,16 @@ object NotificationCaptureStore {
   private const val KEY_RECENT_DEDUPE = "recent_dedupe"
   private const val KEY_LAST_A11Y_SIG = "last_a11y_sig"
   private const val KEY_LAST_A11Y_TIME = "last_a11y_time"
+  private const val KEY_LAST_A11Y_LEN = "last_a11y_len"
+  private const val KEY_CHECKOUT_CONTEXTS = "checkout_contexts"
 
   private const val MAX_PENDING_EVENTS = 500
   private const val MAX_DEBUG_LOGS = 50
   private const val MAX_RECENT_DEDUPE = 200
+  private const val MAX_CHECKOUT_CONTEXTS = 12
   private const val SAME_KEY_REFRESH_WINDOW_MS = 1_500L
-  private const val A11Y_DEBOUNCE_WINDOW_MS = 15_000L
+  private const val A11Y_DEBOUNCE_WINDOW_MS = 60_000L
+  private const val CHECKOUT_CONTEXT_TTL_MS = 90_000L
 
   val DEFAULT_ALLOWED_PACKAGES: Set<String> = setOf(
     "com.tencent.mm",
@@ -131,19 +135,111 @@ object NotificationCaptureStore {
   }
 
   @Synchronized
-  fun shouldDebounceAccessibility(context: Context, signature: String): Boolean {
+  fun shouldDebounceAccessibility(
+    context: Context,
+    signature: String,
+    detailLength: Int = 0,
+  ): Boolean {
     val p = prefs(context)
     val now = System.currentTimeMillis()
     val lastSig = p.getString(KEY_LAST_A11Y_SIG, null)
     val lastTime = p.getLong(KEY_LAST_A11Y_TIME, 0L)
+    val lastLen = p.getInt(KEY_LAST_A11Y_LEN, 0)
     if (lastSig == signature && now - lastTime <= A11Y_DEBOUNCE_WINDOW_MS) {
-      return true
+      // Allow one follow-up emission when a progressive render reveals richer fields
+      // (e.g. payment method/card last4 finishing layout 1-2s after the initial amount).
+      if (detailLength <= lastLen + 10) {
+        return true
+      }
     }
     p.edit()
       .putString(KEY_LAST_A11Y_SIG, signature)
       .putLong(KEY_LAST_A11Y_TIME, now)
+      .putInt(KEY_LAST_A11Y_LEN, detailLength)
       .apply()
     return false
+  }
+
+  /**
+   * Stores short-lived checkout sheet context (never enqueued as a transaction)
+   * so a redacted notification arriving seconds later can inherit the real merchant.
+   */
+  @Synchronized
+  fun saveCheckoutContext(
+    context: Context,
+    packageName: String,
+    amountMinor: Long,
+    merchant: String,
+    fundingHint: String? = null,
+  ) {
+    if (amountMinor <= 0L || merchant.isBlank()) return
+    val p = prefs(context)
+    val now = System.currentTimeMillis()
+    val existing = readJsonArray(p.getString(KEY_CHECKOUT_CONTEXTS, null))
+    val kept = mutableListOf<JSONObject>()
+    for (i in 0 until existing.length()) {
+      val item = existing.optJSONObject(i) ?: continue
+      val updatedAt = item.optLong("t", 0L)
+      if (now - updatedAt > CHECKOUT_CONTEXT_TTL_MS) continue
+      if (item.optString("p") == packageName && item.optLong("a", -1L) == amountMinor) {
+        continue
+      }
+      kept.add(item)
+    }
+    val entry = JSONObject()
+      .put("p", packageName)
+      .put("a", amountMinor)
+      .put("m", merchant.take(80))
+      .put("t", now)
+    if (!fundingHint.isNullOrBlank()) {
+      entry.put("f", fundingHint.take(60))
+    }
+    kept.add(entry)
+    val trimmed = if (kept.size > MAX_CHECKOUT_CONTEXTS) {
+      kept.takeLast(MAX_CHECKOUT_CONTEXTS)
+    } else {
+      kept
+    }
+    val next = JSONArray()
+    trimmed.forEach(next::put)
+    p.edit().putString(KEY_CHECKOUT_CONTEXTS, next.toString()).apply()
+  }
+
+  /**
+   * Peeks and consumes a recent checkout context matching [packageName] and [amountMinor].
+   */
+  @Synchronized
+  fun consumeCheckoutContext(
+    context: Context,
+    packageName: String,
+    amountMinor: Long,
+  ): Pair<String, String?>? {
+    if (amountMinor <= 0L) return null
+    val p = prefs(context)
+    val now = System.currentTimeMillis()
+    val existing = readJsonArray(p.getString(KEY_CHECKOUT_CONTEXTS, null))
+    val kept = mutableListOf<JSONObject>()
+    var matched: Pair<String, String?>? = null
+    for (i in 0 until existing.length()) {
+      val item = existing.optJSONObject(i) ?: continue
+      val updatedAt = item.optLong("t", 0L)
+      if (now - updatedAt > CHECKOUT_CONTEXT_TTL_MS) continue
+      if (matched == null && item.optString("p") == packageName && item.optLong("a", -1L) == amountMinor) {
+        val merchant = item.optString("m").trim()
+        val funding = item.optString("f").trim().takeIf { it.isNotEmpty() }
+        if (merchant.isNotEmpty()) {
+          matched = merchant to funding
+          continue
+        }
+      }
+      kept.add(item)
+    }
+    if (matched != null || kept.size != existing.length()) {
+      val next = JSONArray()
+      kept.forEach(next::put)
+      p.edit().putString(KEY_CHECKOUT_CONTEXTS, next.toString()).apply()
+    }
+    return matched
   }
 
   @Synchronized

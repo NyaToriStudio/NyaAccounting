@@ -76,17 +76,61 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
     if (snippets.isEmpty()) return
 
-    val joined = snippets.joinToString("\n")
-    if (!PAYMENT_SUCCESS_PATTERN.containsMatchIn(joined)) return
-    val amountMatch = AMOUNT_PATTERN.find(joined) ?: return
+    val head = snippets.take(10).joinToString("\n")
+    // Reject main app home/tab screens where a lower message card can mention "支付成功".
+    if (HOME_SCREEN_EXCLUSION_PATTERN.containsMatchIn(head)) return
 
-    val signature = "$pkg|${amountMatch.value}"
-    if (NotificationCaptureStore.shouldDebounceAccessibility(this, signature)) {
+    val joined = snippets.joinToString("\n")
+    val amountMinor = extractAmountMinorFromSnippets(snippets) ?: return
+
+    // 1. Bill detail page (enrichment-only: backfills real merchant/description on existing records).
+    val isBillDetail =
+      BILL_DETAIL_PATTERN.containsMatchIn(head) &&
+        BILL_DETAIL_FIELD_PATTERN.containsMatchIn(joined)
+    if (isBillDetail) {
+      val body = snippets.take(36).joinToString("，").take(900)
+      val signature = "$pkg|detail|$amountMinor"
+      if (NotificationCaptureStore.shouldDebounceAccessibility(this, signature, body.length)) {
+        return
+      }
+      val title = if (pkg == WECHAT_PACKAGE) "微信账单详情页" else "支付宝账单详情页"
+      enqueueAccessibilityEvent(pkg, title, body, signature)
       return
     }
 
-    val title = if (pkg == WECHAT_PACKAGE) "微信支付成功页" else "支付宝支付成功页"
-    val body = snippets.take(12).joinToString("，").take(400)
+    // 2. Payment success page (require indicator near the top of the screen).
+    if (PAYMENT_SUCCESS_PATTERN.containsMatchIn(head)) {
+      val body = snippets.take(24).joinToString("，").take(600)
+      val signature = "$pkg|success|$amountMinor"
+      if (NotificationCaptureStore.shouldDebounceAccessibility(this, signature, body.length)) {
+        return
+      }
+      val title = if (pkg == WECHAT_PACKAGE) "微信支付成功页" else "支付宝支付成功页"
+      enqueueAccessibilityEvent(pkg, title, body, signature)
+      return
+    }
+
+    // 3. Checkout sheet pre-capture (stored only in a 90s context cache; never creates a tx).
+    if (CHECKOUT_PATTERN.containsMatchIn(joined)) {
+      val (merchant, funding) = extractCheckoutHints(snippets)
+      if (!merchant.isNullOrBlank()) {
+        NotificationCaptureStore.saveCheckoutContext(
+          context = this,
+          packageName = pkg,
+          amountMinor = amountMinor,
+          merchant = merchant,
+          fundingHint = funding,
+        )
+      }
+    }
+  }
+
+  private fun enqueueAccessibilityEvent(
+    pkg: String,
+    title: String,
+    body: String,
+    signature: String,
+  ) {
     val now = System.currentTimeMillis()
     NotificationCaptureStore.enqueueEvent(
       context = this,
@@ -109,13 +153,79 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     NotificationCaptureModule.emitEventsAvailable()
   }
 
+  private fun extractAmountMinorFromSnippets(snippets: List<String>): Long? {
+    for (i in snippets.indices) {
+      val token = snippets[i]
+      val direct = AMOUNT_PATTERN.find(token)
+      if (direct != null) {
+        val parsed = parseAmountMinor(direct.value)
+        if (parsed != null) return parsed
+      }
+      // Handle signed decimal amounts shown on Alipay/WeChat bill detail pages (e.g. "-13.00")
+      if (SIGNED_DECIMAL_AMOUNT_PATTERN.matches(token)) {
+        val parsed = parseAmountMinor(token)
+        if (parsed != null) return parsed
+      }
+      // Handle split currency symbol and digits: e.g. "¥" followed by "24.00"
+      if ((token == "¥" || token == "￥") && i + 1 < snippets.size) {
+        val next = snippets[i + 1]
+        if (BARE_AMOUNT_PATTERN.matches(next)) {
+          val parsed = parseAmountMinor(next)
+          if (parsed != null) return parsed
+        }
+      }
+    }
+    return null
+  }
+
+  private fun parseAmountMinor(raw: String): Long? {
+    val digits = raw.replace(Regex("[^0-9.]"), "")
+    val value = digits.toDoubleOrNull() ?: return null
+    val minor = Math.round(value * 100.0)
+    return if (minor > 0L) minor else null
+  }
+
+  private fun extractCheckoutHints(snippets: List<String>): Pair<String?, String?> {
+    var merchant: String? = null
+    var funding: String? = null
+    for (i in snippets.indices) {
+      val token = snippets[i]
+      if (funding == null && FUNDING_HINT_PATTERN.containsMatchIn(token) && token.length <= 40) {
+        funding = token
+        continue
+      }
+      if (merchant == null && (token == "收款方" || token == "商户" || token == "订单信息" || token == "商品")) {
+        val next = snippets.getOrNull(i + 1)
+        if (!next.isNullOrBlank() && !isCheckoutNoise(next)) {
+          merchant = next
+        }
+      }
+    }
+    if (merchant == null) {
+      // Fall back to the first concise non-noise token near the top of the checkout sheet.
+      merchant = snippets.take(14).firstOrNull { token ->
+        token.length in 2..40 && !isCheckoutNoise(token) && !FUNDING_HINT_PATTERN.containsMatchIn(token)
+      }
+    }
+    return merchant to funding
+  }
+
+  private fun isCheckoutNoise(token: String): Boolean {
+    if (token == "¥" || token == "￥" || BARE_AMOUNT_PATTERN.matches(token) || AMOUNT_PATTERN.matches(token)) {
+      return true
+    }
+    return CHECKOUT_NOISE_PATTERN.containsMatchIn(token)
+  }
+
   private fun collectNodeTexts(
     node: AccessibilityNodeInfo?,
     output: MutableList<String>,
     depth: Int,
   ) {
     if (node == null || depth > MAX_A11Y_DEPTH || output.size >= MAX_A11Y_NODES) return
-    node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 80 }?.let { text ->
+    val rawText = node.text?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
+      ?: node.contentDescription?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
+    rawText?.takeIf { it.length <= 80 }?.let { text ->
       if (output.lastOrNull() != text) {
         output.add(text)
       }
@@ -295,10 +405,19 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private const val MAX_SCREENSHOT_RETRIES = 2
     private const val WECHAT_PACKAGE = "com.tencent.mm"
     private const val ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
-    private const val MAX_A11Y_DEPTH = 14
-    private const val MAX_A11Y_NODES = 60
+    private const val MAX_A11Y_DEPTH = 20
+    private const val MAX_A11Y_NODES = 80
+    private val HOME_SCREEN_EXCLUSION_PATTERN = Regex("松开刷新|扫一扫|收付款|我的小程序|发现|通讯录")
     private val PAYMENT_SUCCESS_PATTERN = Regex("支付成功|付款成功")
-    private val AMOUNT_PATTERN = Regex("[¥￥]\\s*\\d+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})\\s*元")
+    private val BILL_DETAIL_PATTERN = Regex("账单详情|交易详情")
+    private val BILL_DETAIL_FIELD_PATTERN = Regex("商品说明|商户全称|付款方式|当前状态|创建时间|交易单号")
+    private val CHECKOUT_PATTERN = Regex("立即付款|确认付款|确认支付|指纹支付|刷脸支付|面容支付|使用密码")
+    private val CHECKOUT_NOISE_PATTERN =
+      Regex("立即付款|确认付款|确认支付|指纹支付|刷脸支付|面容支付|使用密码|付款方式|支付方式|支付宝|微信支付|返回|关闭|取消|详情|收款方|商户|订单信息|商品|优惠|立减|红包|切换|更多|安全保障|请输入密码|请验证|翻译本页")
+    private val FUNDING_HINT_PATTERN = Regex("储蓄卡|信用卡|借记卡|花呗|余额宝|余利宝|零钱通|零钱|网商银行|银行.*\\(\\d{4}\\)")
+    private val AMOUNT_PATTERN = Regex("[¥￥]\\s*\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?|\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?\\s*元")
+    private val BARE_AMOUNT_PATTERN = Regex("\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?")
+    private val SIGNED_DECIMAL_AMOUNT_PATTERN = Regex("[+-]\\d+(?:,\\d{3})*\\.\\d{2}")
 
     @Volatile
     var instance: ScreenCaptureAccessibilityService? = null

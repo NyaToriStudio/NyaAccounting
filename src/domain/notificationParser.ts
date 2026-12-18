@@ -47,7 +47,7 @@ const REPAYMENT_PATTERN =
 const REFUND_PATTERN =
   /退款|退货|退回|撤单|撤销成功|冲正|已退至|原路退回|refund/i;
 const INVESTMENT_PATTERN =
-  /理财申购|基金申购|基金赎回|理财赎回|买入基金|余额宝收益|股票|证券|国债逆回购/;
+  /理财申购|基金申购|基金赎回|理财赎回|买入基金|基金买入|基金定投|定投扣款|定投成功|定投金额|定投受理|基金转换|认购成功|余额宝收益|蚂蚁基金|蚂蚁财富|天天基金|基金销售|基金管理|股票|证券|国债逆回购|存金宝|积存金|养老金|个人养老金|朝朝宝|活钱\+|帮你投|投顾|买入[^。，\n]{1,40}基金|基金[^。，\n]{0,40}(?:买入|申购|定投|确认成功)/;
 const TRANSFER_PATTERN =
   /转入余额宝|余额宝转出|转入零钱通|零钱通转出|转入余利宝|余利宝转出|提现|零钱提现|本人账户|同名账户|内部转账|账户互转|充值成功|已充值|转出至.*银行|转入至.*银行/;
 const MYBANK_INTERNAL_PATTERN =
@@ -60,6 +60,18 @@ const SETTLEMENT_PATTERN = /正式入账|账单入账|已入账|记账日/;
 const SMS_BANK_GATE_PATTERN =
   /银行|尾号|消费|支出|扣款|代扣|退款|退货|还款|人民币|美元|港币|日元|欧元|英镑|CNY|USD|HKD|JPY|EUR|GBP/i;
 const SMS_OTP_PATTERN = /验证码|校验码|动态码|动态密码|OTP|请勿泄露|切勿告知他人/i;
+const REDACTED_NOTIFICATION_PATTERN = /已隐藏敏感通知内容|敏感通知内容已隐藏/;
+const ALIPAY_SPAM_PATTERN =
+  /能量快成熟|绿色能量|蚂蚁庄园|小鸡|芝麻粒|炼金|自选股|自选资金流向|农场|浇水|施肥|快来收我|总资产收益更新提醒|总资产理财收益已更新/;
+const ALIPAY_PAYMENT_GATE_PATTERN =
+  /交易提醒|网商银行|支出|支付|付款|扣款|消费|退款|退货|还款|基金|定投|申购|赎回|买入|理财|余额宝|余利宝|转账|转入|转出|花呗|借呗|账单|收款/;
+const A11Y_HOME_EXCLUSION_PATTERN = /松开刷新|扫一扫|收付款|我的小程序/;
+const A11Y_NOISE_TOKEN_PATTERN =
+  /^(?:支付成功|付款成功|交易成功|账单详情|交易详情|回首页|返回首页|完成|翻译本页|付款方式|支付方式|收款方|商户全称|商品说明|交易时间|创建时间|交易单号|商户单号|当前状态|账单分类|标签和备注|查看详情|详情|返回|关闭|优惠|立减|红包|更多|安全保障|有疑问|对此订单有疑问|对订单有疑惑|全部|¥|￥)$/;
+const A11Y_FUNDING_TOKEN_PATTERN =
+  /储蓄卡|信用卡|借记卡|花呗|余额宝|余利宝|零钱通|零钱|网商银行|银行.*\(\d{4}\)|尾号\d{4}/;
+const A11Y_PURE_AMOUNT_PATTERN =
+  /^[¥￥+-]?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\s*元?$/;
 
 const CURRENCY_TOKEN_MAP: Record<string, CurrencyCode> = {
   '¥': 'CNY',
@@ -165,7 +177,9 @@ export function extractAmountAndCurrency(
   rawText: string,
   defaultCurrency: CurrencyCode = 'CNY',
 ): ExtractedAmount | null {
-  const cleaned = stripBalanceClauses(rawText);
+  // Normalize split currency symbol nodes like "¥，24.00" or "￥, 24.00" from accessibility trees.
+  const normalizedSplitCurrency = rawText.replace(/([¥￥])\s*[，,]\s*(\d)/g, '$1$2');
+  const cleaned = stripBalanceClauses(normalizedSplitCurrency);
 
   // Prefix currency symbol/code/name: e.g. "人民币50.00元", "USD 9.99", "US$9.99", "¥32.5", "HK$78.00"
   const prefixPattern =
@@ -190,6 +204,18 @@ export function extractAmountAndCurrency(
     const amountMinor = majorToMinor(numeric, currency);
     if (amountMinor !== null && amountMinor > 0) {
       return { amountMinor, currency };
+    }
+  }
+
+  // Signed decimal amount commonly shown on bill detail pages (e.g. "-13.00", "，-57.44，")
+  const signedMatch = /(?:^|[\s，,\n])[+-]([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\.([0-9]{2})(?=$|[\s，,\n。])/.exec(
+    cleaned,
+  );
+  if (signedMatch) {
+    const numeric = Number(`${signedMatch[1].replace(/,/g, '')}.${signedMatch[2]}`);
+    const amountMinor = majorToMinor(numeric, defaultCurrency);
+    if (amountMinor !== null && amountMinor > 0) {
+      return { amountMinor, currency: defaultCurrency };
     }
   }
 
@@ -319,6 +345,129 @@ function classifyKind(
  * Mirrors the fine-grained native filter so non-payment chats and OTP SMS
  * messages never turn into ledger entries or reach AI fallback.
  */
+function extractAccessibilityFields(
+  text: string,
+  fallback: string,
+): { merchant: string; isPlaceholder: boolean; description?: string } {
+  const tokens = text
+    .split(/[，,\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  let explicitMerchant = '';
+  let explicitDescription = '';
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    const next = tokens[i + 1];
+    if (
+      !explicitMerchant &&
+      /^(?:收款方|商户全称|商户名称|对方户名)$/.test(token) &&
+      next &&
+      !A11Y_NOISE_TOKEN_PATTERN.test(next) &&
+      !A11Y_PURE_AMOUNT_PATTERN.test(next)
+    ) {
+      explicitMerchant = cleanMerchant(next);
+    }
+    if (
+      !explicitDescription &&
+      /^(?:商品说明|商品|订单信息)$/.test(token) &&
+      next &&
+      !A11Y_NOISE_TOKEN_PATTERN.test(next) &&
+      !A11Y_PURE_AMOUNT_PATTERN.test(next)
+    ) {
+      explicitDescription = cleanMerchant(next);
+    }
+  }
+
+  if (explicitMerchant) {
+    return {
+      merchant: explicitMerchant,
+      isPlaceholder: isPlaceholderMerchantName(explicitMerchant),
+      ...(explicitDescription ? { description: explicitDescription } : {}),
+    };
+  }
+
+  // Also try inline label syntax (e.g. "收款方：星巴克")
+  const inline = extractMerchantFromText(text, '');
+  if (inline.merchant && !inline.isPlaceholder) {
+    return {
+      merchant: inline.merchant,
+      isPlaceholder: false,
+      ...(explicitDescription ? { description: explicitDescription } : {}),
+    };
+  }
+
+  // Pick a concrete non-noise token adjacent to an amount token, or the first non-noise token.
+  const isCandidate = (token: string): boolean => {
+    const cleaned = cleanMerchant(token);
+    if (cleaned.length < 2 || cleaned.length > 48) return false;
+    if (A11Y_NOISE_TOKEN_PATTERN.test(cleaned)) return false;
+    if (A11Y_FUNDING_TOKEN_PATTERN.test(cleaned)) return false;
+    if (A11Y_PURE_AMOUNT_PATTERN.test(cleaned)) return false;
+    if (/^\d{4}-\d{2}-\d{2}/.test(cleaned) || /^\d{10,}$/.test(cleaned)) return false;
+    if (/^(?:已支付|支付方式|已扣款|交易关闭)$/.test(cleaned)) return false;
+    if (isPlaceholderMerchantName(cleaned)) return false;
+    return true;
+  };
+
+  for (let i = 1; i < tokens.length; i += 1) {
+    if (A11Y_PURE_AMOUNT_PATTERN.test(tokens[i]) && isCandidate(tokens[i - 1])) {
+      return {
+        merchant: cleanMerchant(tokens[i - 1]),
+        isPlaceholder: false,
+        ...(explicitDescription ? { description: explicitDescription } : {}),
+      };
+    }
+  }
+
+  const firstCandidate = tokens.find(isCandidate);
+  if (firstCandidate) {
+    return {
+      merchant: cleanMerchant(firstCandidate),
+      isPlaceholder: false,
+      ...(explicitDescription ? { description: explicitDescription } : {}),
+    };
+  }
+
+  return {
+    merchant: fallback,
+    isPlaceholder: true,
+    ...(explicitDescription ? { description: explicitDescription } : {}),
+  };
+}
+
+function parseFundConfirmationDetails(
+  combined: string,
+  defaultCurrency: CurrencyCode,
+): { originalPurchaseDate?: LocalDate; confirmedTotalMinor?: number } | null {
+  if (!/基金申购确认成功|基金已确认成功/.test(combined)) {
+    return null;
+  }
+  const dateMatch = /你于(\d{4}-\d{2}-\d{2})买入/.exec(combined);
+  const confirmedMatch = /确认金额[：:\s]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元/.exec(combined);
+  const feeMatch = /手续费[：:\s]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元/.exec(combined);
+  const confirmedMinor = confirmedMatch
+    ? majorToMinor(Number(confirmedMatch[1].replace(/,/g, '')), defaultCurrency)
+    : null;
+  const feeMinor = feeMatch
+    ? majorToMinor(Number(feeMatch[1].replace(/,/g, '')), defaultCurrency)
+    : 0;
+  const confirmedTotalMinor =
+    confirmedMinor !== null && confirmedMinor > 0
+      ? confirmedMinor + (feeMinor ?? 0)
+      : undefined;
+  return {
+    ...(dateMatch ? { originalPurchaseDate: dateMatch[1] as LocalDate } : {}),
+    ...(confirmedTotalMinor ? { confirmedTotalMinor } : {}),
+  };
+}
+
+function extractDescriptionFromText(text: string): string | undefined {
+  const match = /(?:商品说明|商品名称|商品|订单信息|交易说明)[：:\s]+([^\n，。,；;]{2,80})/.exec(text);
+  const cleaned = cleanMerchant(match?.[1]);
+  return cleaned || undefined;
+}
+
 export function isLikelyPaymentNotification(
   event: Pick<CapturedPaymentEvent, 'source' | 'packageName' | 'title' | 'text'>,
 ): boolean {
@@ -332,18 +481,63 @@ export function isLikelyPaymentNotification(
   if (SMS_OTP_PATTERN.test(combined)) {
     return false;
   }
+  if (REDACTED_NOTIFICATION_PATTERN.test(combined)) {
+    return false;
+  }
+  if (event.source === 'accessibility' && A11Y_HOME_EXCLUSION_PATTERN.test(combined)) {
+    return false;
+  }
   if (event.packageName === WECHAT_PACKAGE) {
     if (event.source === 'accessibility') {
-      return /支付成功|已支付|付款成功/.test(combined);
+      return /支付成功|已支付|付款成功|账单详情|交易详情/.test(combined);
     }
     return /微信支付|微信收款|收付款|服务通知|银行|支付凭证|扣费|扣款|退款/.test(
       combined,
     );
   }
+  if (event.packageName === ALIPAY_PACKAGE) {
+    if (event.source === 'accessibility') {
+      return /支付成功|已支付|付款成功|账单详情|交易详情/.test(combined);
+    }
+    if (ALIPAY_SPAM_PATTERN.test(combined)) {
+      return false;
+    }
+    if (!/\d/.test(combined)) {
+      return false;
+    }
+    return ALIPAY_PAYMENT_GATE_PATTERN.test(combined);
+  }
   if (SMS_PACKAGES.has(event.packageName)) {
     return SMS_BANK_GATE_PATTERN.test(combined);
   }
   return true;
+}
+
+/**
+ * Returns true only when an unparsed event looks like a real payment/transaction
+ * notice containing a monetary amount, preventing spam or redacted notifications
+ * from consuming AI fallback quota.
+ */
+export function shouldTryAiFallback(
+  event: Pick<CapturedPaymentEvent, 'source' | 'packageName' | 'title' | 'text'>,
+  defaultCurrency: CurrencyCode = 'CNY',
+): boolean {
+  if (!isLikelyPaymentNotification(event)) {
+    return false;
+  }
+  const combined = `${event.title}\n${event.text}`.trim();
+  return extractAmountAndCurrency(combined, defaultCurrency) !== null;
+}
+
+export function inferEventRole(
+  event: Pick<CapturedPaymentEvent, 'packageName' | 'title' | 'text'>,
+): CapturedEventRole {
+  const combined = `${event.title}\n${event.text}`;
+  if (event.packageName === ALIPAY_PACKAGE && /网商银行/.test(event.title)) {
+    return 'backend';
+  }
+  const issuer = detectBankIssuer(event.packageName, combined);
+  return resolveRole(event.packageName, issuer, issuer ? 'bank_app' : 'unknown');
 }
 
 function buildFundingInstrument(
@@ -423,15 +617,24 @@ export function parsePaymentEvent(
       const amount = extractAmountAndCurrency(combined, defaultCurrency);
       if (!amount) return null;
       const kind =
-        event.source === 'accessibility'
+        classifyKind(combined, { isWechatOrAlipay: true }) ??
+        (event.source === 'accessibility'
           ? 'expense'
-          : classifyKind(combined, { isWechatOrAlipay: true }) ??
-            (/微信支付凭证|支付成功|已支付|付款/.test(combined) ? 'expense' : null);
+          : /微信支付凭证|支付成功|已支付|付款/.test(combined)
+            ? 'expense'
+            : null);
       if (!kind) return null;
-      const { merchant, isPlaceholder } = extractMerchantFromText(
-        combined,
-        kind === 'refund' ? '微信退款' : '微信消费',
-      );
+      const isBillDetail =
+        event.source === 'accessibility' && /账单详情|交易详情/.test(title);
+      const fallback = kind === 'refund' ? '微信退款' : '微信消费';
+      const extracted =
+        event.source === 'accessibility'
+          ? extractAccessibilityFields(text, fallback)
+          : {
+              ...extractMerchantFromText(combined, fallback),
+              description: extractDescriptionFromText(combined),
+            };
+      const { merchant, isPlaceholder, description } = extracted;
       const bankInText = detectBankIssuer('', combined);
       return {
         eventId: event.id,
@@ -444,30 +647,82 @@ export function parsePaymentEvent(
         time,
         merchant,
         isPlaceholderMerchant: isPlaceholder,
+        ...(description ? { description } : {}),
+        ...(isBillDetail ? { isEnrichmentOnly: true } : {}),
         paymentChannel: 'wechat_pay',
         fundingInstrument: buildFundingInstrument(combined, bankInText),
         confidence: isPlaceholder ? 0.8 : 0.94,
         fingerprint,
-        parserId: event.source === 'accessibility' ? 'wechat_accessibility' : 'wechat_notification',
+        parserId: isBillDetail
+          ? 'wechat_bill_detail'
+          : event.source === 'accessibility'
+            ? 'wechat_accessibility'
+            : 'wechat_notification',
       };
     }
   }
 
-  // 2. Alipay (notification + accessibility payment success page)
+  // 2. Alipay (notification + accessibility payment success page + embedded MYbank notice)
   if (pkg === ALIPAY_PACKAGE) {
+    // 2a. Embedded MYbank service notice inside Alipay (e.g. "网商银行交易提醒 / 支付宝支付57.54元")
+    if (event.source === 'notification' && /网商银行/.test(title)) {
+      const amount = extractAmountAndCurrency(combined, defaultCurrency);
+      if (!amount) return null;
+      const kind =
+        classifyKind(combined, { isMybank: false }) ??
+        (/支付宝支付|快捷支付|支付|扣款|支出/.test(text) ? 'expense' : null);
+      if (!kind) return null;
+      const fallback = kind === 'refund' ? '网商银行退款' : '支付宝消费';
+      const { merchant, isPlaceholder } = extractMerchantFromText(combined, fallback);
+      return {
+        eventId: event.id,
+        source: event.source,
+        role: 'backend',
+        kind,
+        amountMinor: amount.amountMinor,
+        currency: amount.currency,
+        date,
+        time,
+        merchant,
+        isPlaceholderMerchant: isPlaceholder,
+        paymentChannel: 'alipay',
+        thirdPartyChannelHint: 'alipay',
+        fundingInstrument: buildFundingInstrument(combined, '网商银行'),
+        confidence: 0.92,
+        fingerprint,
+        parserId: 'alipay_mybank_notice',
+      };
+    }
+
     const amount = extractAmountAndCurrency(combined, defaultCurrency);
     if (!amount) return null;
     const kind =
-      event.source === 'accessibility'
+      classifyKind(combined, { isWechatOrAlipay: true }) ??
+      (event.source === 'accessibility'
         ? 'expense'
-        : classifyKind(combined, { isWechatOrAlipay: true }) ??
-          (/支出|付款成功|支付成功|已支付|扣款/.test(combined) ? 'expense' : null);
+        : /支出|付款成功|支付成功|已支付|扣款/.test(combined)
+          ? 'expense'
+          : null);
     if (!kind) return null;
-    const { merchant, isPlaceholder } = extractMerchantFromText(
-      combined,
-      kind === 'refund' ? '支付宝退款' : '支付宝消费',
-    );
+    const isBillDetail =
+      event.source === 'accessibility' && /账单详情|交易详情/.test(title);
+    const fallback = kind === 'refund' ? '支付宝退款' : '支付宝消费';
+    const extracted =
+      event.source === 'accessibility'
+        ? extractAccessibilityFields(text, fallback)
+        : {
+            ...extractMerchantFromText(combined, fallback),
+            description: extractDescriptionFromText(combined),
+          };
+    const { merchant, isPlaceholder, description } = extracted;
     const bankInText = detectBankIssuer('', combined);
+    const fundConfirm =
+      kind === 'investment' ? parseFundConfirmationDetails(combined, defaultCurrency) : null;
+    const isGenericDeduction =
+      event.source === 'notification' &&
+      title === '交易提醒' &&
+      isPlaceholder &&
+      /你有一笔.*支出/.test(text);
     return {
       eventId: event.id,
       source: event.source,
@@ -479,11 +734,29 @@ export function parsePaymentEvent(
       time,
       merchant,
       isPlaceholderMerchant: isPlaceholder,
+      ...(description ? { description } : {}),
+      ...(isBillDetail ? { isEnrichmentOnly: true } : {}),
+      ...(isGenericDeduction ? { isGenericDeduction: true } : {}),
+      ...(fundConfirm
+        ? {
+            isFundConfirmation: true,
+            ...(fundConfirm.originalPurchaseDate
+              ? { originalPurchaseDate: fundConfirm.originalPurchaseDate }
+              : {}),
+            ...(fundConfirm.confirmedTotalMinor
+              ? { confirmedTotalMinor: fundConfirm.confirmedTotalMinor }
+              : {}),
+          }
+        : {}),
       paymentChannel: 'alipay',
       fundingInstrument: buildFundingInstrument(combined, bankInText),
       confidence: isPlaceholder ? 0.8 : 0.94,
       fingerprint,
-      parserId: event.source === 'accessibility' ? 'alipay_accessibility' : 'alipay_notification',
+      parserId: isBillDetail
+        ? 'alipay_bill_detail'
+        : event.source === 'accessibility'
+          ? 'alipay_accessibility'
+          : 'alipay_notification',
     };
   }
 

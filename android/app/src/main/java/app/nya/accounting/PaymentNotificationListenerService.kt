@@ -44,12 +44,33 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
     val normalText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
     val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
-    val text = buildString {
-      val body = if (bigText.length >= normalText.length) bigText else normalText
+    val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim().orEmpty()
+    val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+      ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+      ?.distinct()
+      .orEmpty()
+    val ticker = notification.tickerText?.toString()?.trim().orEmpty()
+    var text = buildString {
+      val body = when {
+        textLines.isNotEmpty() -> textLines.joinToString("\n")
+        bigText.length >= normalText.length -> bigText
+        else -> normalText
+      }
       if (body.isNotBlank()) append(body)
+      if (textLines.isNotEmpty() && normalText.isNotBlank() && !body.contains(normalText)) {
+        if (isNotEmpty()) append('\n')
+        append(normalText)
+      }
       if (subText.isNotBlank() && !body.contains(subText)) {
         if (isNotEmpty()) append(' ')
         append(subText)
+      }
+      if (summaryText.isNotBlank() && !body.contains(summaryText) && !subText.contains(summaryText)) {
+        if (isNotEmpty()) append(' ')
+        append(summaryText)
+      }
+      if (isEmpty() && ticker.isNotBlank() && ticker != title) {
+        append(ticker)
       }
     }.trim()
 
@@ -61,6 +82,27 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     val key = sbn.key ?: "$pkg:${sbn.id}"
     if (NotificationCaptureStore.isDuplicateNotification(this, key, postTimeMs, combined.hashCode())) {
       return
+    }
+
+    // Attach pre-captured checkout sheet context when a generic deduction arrives
+    // without a concrete merchant name (e.g. Alipay "你有一笔XX元的支出").
+    if (isGenericDeductionNotification(pkg, title, text)) {
+      val amountMinor = extractAmountMinor(text)
+      if (amountMinor != null) {
+        val ctx = NotificationCaptureStore.consumeCheckoutContext(this, pkg, amountMinor)
+        if (ctx != null) {
+          val (merchant, funding) = ctx
+          text = buildString {
+            append(text)
+            append("\n商户：")
+            append(merchant)
+            if (!funding.isNullOrBlank()) {
+              append("\n付款方式：")
+              append(funding)
+            }
+          }
+        }
+      }
     }
 
     NotificationCaptureStore.enqueueEvent(
@@ -95,8 +137,20 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     if (OTP_PATTERN.containsMatchIn(combined)) {
       return false
     }
+    if (REDACTED_PATTERN.containsMatchIn(combined)) {
+      return false
+    }
     if (pkg == WECHAT_PACKAGE) {
       return WECHAT_PAYMENT_PATTERN.containsMatchIn(combined)
+    }
+    if (pkg == ALIPAY_PACKAGE) {
+      if (ALIPAY_SPAM_PATTERN.containsMatchIn(combined)) {
+        return false
+      }
+      if (!DIGIT_PATTERN.containsMatchIn(combined)) {
+        return false
+      }
+      return ALIPAY_PAYMENT_PATTERN.containsMatchIn(combined)
     }
     if (SMS_PACKAGES.contains(pkg)) {
       return SMS_BANK_PATTERN.containsMatchIn(combined)
@@ -104,8 +158,33 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     return true
   }
 
+  private fun isGenericDeductionNotification(pkg: String, title: String, text: String): Boolean {
+    if (pkg == ALIPAY_PACKAGE) {
+      return title.contains("交易提醒") &&
+        text.contains("你有一笔") &&
+        !text.contains("商户") &&
+        !text.contains("收款方")
+    }
+    if (pkg == WECHAT_PACKAGE) {
+      return (title.contains("微信支付") || text.contains("微信支付")) &&
+        !text.contains("收款方") &&
+        !text.contains("商户")
+    }
+    return false
+  }
+
+  private fun extractAmountMinor(text: String): Long? {
+    val match = AMOUNT_MINOR_PATTERN.find(text) ?: return null
+    val raw = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }?.replace(",", "")
+      ?: return null
+    val value = raw.toDoubleOrNull() ?: return null
+    val minor = Math.round(value * 100.0)
+    return if (minor > 0L) minor else null
+  }
+
   companion object {
     private const val WECHAT_PACKAGE = "com.tencent.mm"
+    private const val ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
     private val SMS_PACKAGES = setOf(
       "com.google.android.apps.messaging",
       "com.android.mms",
@@ -115,7 +194,15 @@ class PaymentNotificationListenerService : NotificationListenerService() {
       "com.coloros.mms",
       "com.vivo.message",
     )
+    private val DIGIT_PATTERN = Regex("\\d")
+    private val AMOUNT_MINOR_PATTERN =
+      Regex("(?:[¥￥]|人民币|CNY|RMB)\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)|([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元")
     private val OTP_PATTERN = Regex("验证码|校验码|动态码|动态密码|OTP|请勿泄露|切勿告知他人", RegexOption.IGNORE_CASE)
+    private val REDACTED_PATTERN = Regex("已隐藏敏感通知内容|敏感通知内容已隐藏")
+    private val ALIPAY_SPAM_PATTERN =
+      Regex("能量快成熟|绿色能量|蚂蚁庄园|小鸡|芝麻粒|炼金|自选股|自选资金流向|农场|浇水|施肥|快来收我|总资产收益更新提醒|总资产理财收益已更新")
+    private val ALIPAY_PAYMENT_PATTERN =
+      Regex("交易提醒|网商银行|支出|支付|付款|扣款|消费|退款|退货|还款|基金|定投|申购|赎回|买入|理财|余额宝|余利宝|转账|转入|转出|花呗|借呗|账单|收款")
     private val WECHAT_PAYMENT_PATTERN =
       Regex("微信支付|微信收款|收付款|服务通知|银行|支付凭证|扣费|扣款|退款")
     private val SMS_BANK_PATTERN =
