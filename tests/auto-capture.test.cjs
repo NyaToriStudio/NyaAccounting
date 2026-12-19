@@ -688,4 +688,204 @@ describe('real-world Alipay / MYbank / fund DCA regressions', () => {
       true,
     );
   });
+
+  test('parses YuEBao bill detail with real timestamp & platform category and rolls back misclassified expense hours later', () => {
+    const deductTime = Date.parse('2026-12-19T09:38:15+08:00');
+    const viewTime = Date.parse('2026-12-19T11:42:37+08:00');
+
+    const mybankNotice = domain.parsePaymentEvent({
+      id: 'yb1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '网商银行交易提醒',
+      text: '支付宝支付30.00元',
+      postTimeMs: deductTime,
+    });
+    assert.ok(mybankNotice);
+    const b1 = pipeline.applyAutoCaptureBatch(makeDataset(), [mybankNotice], [], {
+      nowIso: new Date(deductTime + 1_000).toISOString(),
+    });
+    assert.equal(b1.nextDataset.transactions.length, 1);
+    assert.equal(b1.nextDataset.transactions[0].needsReview, true);
+
+    // Exact raw flat accessibility dump from screenshot (with icon_L, opaque token, 账单管理, 订单号)
+    const rawBillDetail = domain.parsePaymentEvent({
+      id: 'yb2',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝账单详情页',
+      text: '余额宝, 30元, 交易成功, 创建时间, 2026-12-19 09:37:41, 付款方式, 网商银行储蓄卡(4695), 交易详情, 1713426337152_icon_L, 定时转入, A*BmLaTJYAY-cAAAAAAAAAAAAAAARQnAQ, 余额宝—银行卡定投, 订单号, 20261219019130100000730084912985, 账单管理, 我的消费图鉴, 账单分类, 投资理财, 标签, 请选择',
+      postTimeMs: viewTime,
+    });
+    assert.ok(rawBillDetail);
+    assert.equal(rawBillDetail.kind, 'investment');
+    assert.equal(rawBillDetail.platformCategory, '投资理财');
+    assert.equal(rawBillDetail.hasExplicitOccurredTime, true);
+    assert.equal(rawBillDetail.date, '2026-12-19');
+    assert.equal(rawBillDetail.time, '09:37:41');
+    assert.ok(!/账单管理|icon_L|订单号/.test(rawBillDetail.merchant));
+
+    // Hours later, viewing the bill detail automatically reverts the 09:38 misclassified expense.
+    const b2 = pipeline.applyAutoCaptureBatch(b1.nextDataset, [rawBillDetail], [], {
+      nowIso: new Date(viewTime + 1_000).toISOString(),
+    });
+    assert.equal(b2.revertedIds.length, 1);
+    assert.equal(b2.nextDataset.transactions.length, 0);
+  });
+
+  test('captures truncated CMB Google One push as pending review and upgrades via bill detail or recurring match', () => {
+    const pushTime = Date.parse('2026-12-19T18:08:12+08:00');
+    const viewTime = Date.parse('2026-12-19T18:35:00+08:00');
+
+    const truncated = domain.parsePaymentEvent({
+      id: 'gp_trunc_1',
+      source: 'notification',
+      packageName: 'com.cmbchina.ccd.pluto.cmbActivity',
+      title: '掌上生活',
+      text: '您在GOOGLE *GOOGLE*ONE 04Mg.co/helppay#CA US有一笔...',
+      postTimeMs: pushTime,
+    });
+    assert.ok(truncated);
+    assert.equal(truncated.isAmountMissing, true);
+    assert.equal(truncated.amountMinor, 0);
+    assert.equal(truncated.merchant, 'GOOGLE *GOOGLE*ONE');
+    assert.equal(truncated.fundingInstrument?.issuer, '招商银行');
+
+    // Case A: Without recurring expense -> creates pending 0-amount review item (0 spending impact)
+    const b1 = pipeline.applyAutoCaptureBatch(makeDataset(), [truncated], [], {
+      nowIso: new Date(pushTime + 1_000).toISOString(),
+    });
+    assert.equal(b1.nextDataset.transactions.length, 1);
+    const pendingTx = b1.nextDataset.transactions[0];
+    assert.equal(pendingTx.status, 'pending');
+    assert.equal(pendingTx.amountMinor, 0);
+    assert.equal(pendingTx.needsReview, true);
+    assert.equal(domain.getSpendingImpactMinor(pendingTx, 'CNY'), 0);
+
+    // Tapping notification to view 掌上生活 bill detail upgrades pending record in-place!
+    const bankDetail = domain.parsePaymentEvent({
+      id: 'gp_detail_1',
+      source: 'accessibility',
+      packageName: 'com.cmbchina.ccd.pluto.cmbActivity',
+      title: '掌上生活账单详情页',
+      text: 'GOOGLE *GOOGLE*ONE\n交易金额：USD 1.99\n交易时间：2026-12-19 18:08:05\n交易卡号：招商银行信用卡(4321)',
+      postTimeMs: viewTime,
+    });
+    assert.ok(bankDetail);
+    assert.equal(bankDetail.isEnrichmentOnly, true);
+    assert.equal(bankDetail.currency, 'USD');
+    assert.equal(bankDetail.amountMinor, 199);
+
+    const b2 = pipeline.applyAutoCaptureBatch(b1.nextDataset, [bankDetail], [], {
+      nowIso: new Date(viewTime + 1_000).toISOString(),
+      convertForeignMinor: mockConvert,
+    });
+    assert.equal(b2.nextDataset.transactions.length, 1);
+    const upgraded = b2.nextDataset.transactions[0];
+    assert.equal(upgraded.status, 'confirmed');
+    assert.equal(upgraded.currency, 'USD');
+    assert.equal(upgraded.amountMinor, 199);
+    assert.equal(upgraded.convertedCurrency, 'CNY');
+    assert.equal(upgraded.conversionSource, 'estimated');
+    assert.equal(upgraded.needsReview, undefined);
+
+    // Case B: With active Google One recurring expense -> backfills recurring amount for review
+    const datasetWithRecurring = makeDataset({
+      recurringExpenses: [
+        {
+          schemaVersion: 1,
+          id: 'rec_g1',
+          name: 'Google One',
+          merchant: 'Google One',
+          amountMinor: 199,
+          currency: 'USD',
+          categoryId: 'digital',
+          cadence: 'monthly',
+          interval: 1,
+          startDate: '2026-01-01',
+          active: true,
+          paymentChannel: 'bank_app',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+    const bRec = pipeline.applyAutoCaptureBatch(datasetWithRecurring, [truncated], [], {
+      nowIso: new Date(pushTime + 1_000).toISOString(),
+      convertForeignMinor: mockConvert,
+    });
+    assert.equal(bRec.nextDataset.transactions.length, 1);
+    const recTx = bRec.nextDataset.transactions[0];
+    assert.equal(recTx.status, 'confirmed');
+    assert.equal(recTx.amountMinor, 199);
+    assert.equal(recTx.currency, 'USD');
+    assert.equal(recTx.categoryId, 'digital');
+    assert.equal(recTx.recurringExpenseId, 'rec_g1');
+    assert.equal(recTx.needsReview, true);
+  });
+
+  test('flags placeholder lunch deduction for review and auto-categorizes + clears review upon structured bill detail enrichment', () => {
+    const lunchTime = Date.parse('2026-12-19T13:34:37+08:00');
+    const eveningView = Date.parse('2026-12-19T20:15:00+08:00');
+
+    const alipay = domain.parsePaymentEvent({
+      id: 'ln1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔54.33元的支出，点击领取4个支付宝积分。',
+      postTimeMs: lunchTime,
+    });
+    const mybank = domain.parsePaymentEvent({
+      id: 'ln2',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '网商银行交易提醒',
+      text: '支付宝支付 54.33元',
+      postTimeMs: lunchTime + 31_000,
+    });
+    assert.ok(alipay && mybank);
+    assert.equal(
+      domain.shouldRefineWithAi(
+        {
+          source: 'notification',
+          packageName: 'com.eg.android.AlipayGphone',
+          title: '交易提醒',
+          text: '你有一笔54.33元的支出，点击领取4个支付宝积分。',
+        },
+        alipay,
+      ),
+      false,
+    );
+
+    const b1 = pipeline.applyAutoCaptureBatch(makeDataset(), [alipay, mybank], [], {
+      nowIso: new Date(lunchTime + 32_000).toISOString(),
+    });
+    assert.equal(b1.nextDataset.transactions.length, 1);
+    assert.equal(b1.nextDataset.transactions[0].merchant, '支付宝消费');
+    assert.equal(b1.nextDataset.transactions[0].needsReview, true);
+
+    // Hours later, viewing Alipay bill detail with real timestamp & platform category enriches it cleanly
+    const detail = domain.parsePaymentEvent({
+      id: 'ln3',
+      source: 'accessibility',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '支付宝账单详情页',
+      text: '广州某茶餐厅，-54.33，交易成功\n创建时间：2026-12-19 13:34:35\n商户全称：广州某茶餐厅\n商品说明：午餐套餐\n账单分类：餐饮美食\n付款方式：网商银行储蓄卡(4695)',
+      postTimeMs: eveningView,
+    });
+    assert.ok(detail);
+    assert.equal(detail.suggestedCategoryId, 'food');
+    assert.equal(detail.hasExplicitOccurredTime, true);
+
+    const b2 = pipeline.applyAutoCaptureBatch(b1.nextDataset, [detail], [], {
+      nowIso: new Date(eveningView + 1_000).toISOString(),
+    });
+    assert.equal(b2.nextDataset.transactions.length, 1);
+    const enriched = b2.nextDataset.transactions[0];
+    assert.equal(enriched.merchant, '广州某茶餐厅');
+    assert.equal(enriched.description, '午餐套餐');
+    assert.equal(enriched.categoryId, 'food');
+    assert.equal(enriched.needsReview, undefined);
+  });
 });

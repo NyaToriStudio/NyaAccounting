@@ -6,4 +6,4 @@
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_description"
     android:notificationTimeout="300"
-    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone" />
+    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone,cmb.pb,com.cmbchina.ccd.pluto.cmbActivity,com.icbc,com.icbc.elife,com.mybank.android.phone" />

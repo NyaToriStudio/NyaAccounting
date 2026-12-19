@@ -102,6 +102,41 @@ export function findRecurringExpenseMatch(
   return matches.length === 1 ? matches[0] : null;
 }
 
+/**
+ * Matches a unique active recurring expense solely by merchant/name identity.
+ * Used when a payment notification was truncated before its amount could be read
+ * (e.g. bank push "您在GOOGLE *GOOGLE*ONE ...有一笔...").
+ */
+export function findRecurringExpenseMatchByMerchant(
+  input: Pick<RecurringExpenseMatchInput, 'merchant' | 'description'>,
+  recurringExpenses: readonly RecurringExpense[],
+): RecurringExpense | null {
+  const merchant = normalizeMatchText(input.merchant);
+  const description = normalizeMatchText(input.description);
+  const capturedText = `${merchant}${description}`;
+  if (capturedText.length < 3) {
+    return null;
+  }
+
+  const matches = recurringExpenses.filter((expense) => {
+    if (!expense.active) {
+      return false;
+    }
+    return [expense.merchant, expense.name].some((value) => {
+      const identity = normalizeMatchText(value);
+      if (identity.length < 3) {
+        return false;
+      }
+      return (
+        capturedText.includes(identity) ||
+        (merchant.length >= 3 && identity.includes(merchant))
+      );
+    });
+  });
+
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function occurrenceAt(
   expense: RecurringExpense,
   occurrenceIndex: number,

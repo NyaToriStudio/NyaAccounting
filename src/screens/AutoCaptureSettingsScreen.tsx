@@ -469,9 +469,11 @@ export function AutoCaptureSettingsScreen({
                 );
                 const badge = !parsed
                   ? '未命中规则'
-                  : parsed.kind !== 'expense' && parsed.kind !== 'refund'
-                    ? `忽略 (${parsed.kind})`
-                    : `${parsed.kind === 'refund' ? '退款' : '支出'} ${formatMoneyMinor(parsed.amountMinor, parsed.currency)} · ${parsed.merchant}`;
+                  : parsed.isAmountMissing
+                    ? `待补金额 · ${parsed.merchant}（原通知被截断）`
+                    : parsed.kind !== 'expense' && parsed.kind !== 'refund'
+                      ? `忽略 (${parsed.kind})${parsed.hasExplicitOccurredTime ? ' · 可回滚误记' : ''}`
+                      : `${parsed.kind === 'refund' ? '退款' : '支出'} ${formatMoneyMinor(parsed.amountMinor, parsed.currency)} · ${parsed.merchant}${parsed.isPlaceholderMerchant ? '（待补全）' : ''}`;
                 return (
                   <View
                     key={entry.id}

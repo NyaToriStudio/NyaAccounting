@@ -63,7 +63,11 @@ export function TransactionRow({
     transaction.kind === 'expense' && transaction.isUnexpected === true;
   const counted =
     isConfirmed && (transaction.kind === 'expense' || isRefund);
-  const amountColor = !isConfirmed
+  const isPendingMissingAmount =
+    transaction.status === 'pending' && transaction.amountMinor === 0;
+  const amountColor = isPendingMissingAmount
+    ? theme.colors.warning
+    : !isConfirmed
     ? theme.colors.textMuted
     : isRefund
     ? theme.colors.success
@@ -75,10 +79,12 @@ export function TransactionRow({
       ? '+'
       : '-'
     : '';
-  const amountLabel = formatMoneyMinor(
-    transaction.amountMinor,
-    transaction.currency,
-  );
+  const amountLabel = isPendingMissingAmount
+    ? '待补金额'
+    : formatMoneyMinor(
+        transaction.amountMinor,
+        transaction.currency,
+      );
   const convertedLabel =
     transaction.convertedCurrency &&
     typeof transaction.convertedAmountMinor === 'number' &&

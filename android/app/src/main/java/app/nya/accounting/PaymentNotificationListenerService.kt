@@ -3,9 +3,15 @@ package app.nya.accounting
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
+import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.RemoteViews
+import android.widget.TextView
 
 class PaymentNotificationListenerService : NotificationListenerService() {
   override fun onListenerConnected() {
@@ -40,24 +46,30 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     if (!NotificationCaptureStore.isPackageAllowed(this, pkg)) return
 
     val extras = notification.extras ?: return
-    val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+    val title = (
+      extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()?.trim()?.takeIf(String::isNotEmpty)
+        ?: extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+      )
     val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
     val normalText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
     val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
     val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim().orEmpty()
+    val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString()?.trim().orEmpty()
     val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
       ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
       ?.distinct()
       .orEmpty()
+    val messagingLines = extractMessagingStyleLines(extras)
     val ticker = notification.tickerText?.toString()?.trim().orEmpty()
     var text = buildString {
       val body = when {
+        messagingLines.isNotEmpty() -> messagingLines.joinToString("\n")
         textLines.isNotEmpty() -> textLines.joinToString("\n")
         bigText.length >= normalText.length -> bigText
         else -> normalText
       }
       if (body.isNotBlank()) append(body)
-      if (textLines.isNotEmpty() && normalText.isNotBlank() && !body.contains(normalText)) {
+      if ((textLines.isNotEmpty() || messagingLines.isNotEmpty()) && normalText.isNotBlank() && !body.contains(normalText)) {
         if (isNotEmpty()) append('\n')
         append(normalText)
       }
@@ -69,10 +81,23 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         if (isNotEmpty()) append(' ')
         append(summaryText)
       }
+      if (infoText.isNotBlank() && !body.contains(infoText) && !subText.contains(infoText)) {
+        if (isNotEmpty()) append(' ')
+        append(infoText)
+      }
       if (isEmpty() && ticker.isNotBlank() && ticker != title) {
         append(ticker)
       }
     }.trim()
+
+    // When a bank/payment push is truncated ("...") or omits the amount in standard extras,
+    // recover any full text carried in custom RemoteViews or non-standard Bundle extras.
+    if (looksTruncatedOrAmountless(text)) {
+      val recovered = recoverFullNotificationText(pkg, notification, extras, title, text)
+      if (recovered != null) {
+        text = recovered
+      }
+    }
 
     val combined = "$title $text".trim()
     if (combined.isBlank()) return
@@ -173,6 +198,108 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     return false
   }
 
+  private fun extractMessagingStyleLines(extras: Bundle): List<String> {
+    return runCatching {
+      @Suppress("DEPRECATION")
+      val rawMessages = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return emptyList()
+      rawMessages.mapNotNull { parcelable ->
+        val bundle = parcelable as? Bundle ?: return@mapNotNull null
+        val msgText = bundle.getCharSequence("text")?.toString()?.trim().orEmpty()
+        if (msgText.isBlank()) return@mapNotNull null
+        val sender = bundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
+        if (sender.isNotBlank() && !msgText.contains(sender)) "$sender：$msgText" else msgText
+      }.distinct()
+    }.getOrDefault(emptyList())
+  }
+
+  private fun looksTruncatedOrAmountless(text: String): Boolean {
+    if (text.isBlank()) return true
+    if (text.endsWith("...") || text.endsWith("…")) return true
+    return extractAmountMinor(text) == null && !FOREIGN_AMOUNT_HINT_PATTERN.containsMatchIn(text)
+  }
+
+  private fun recoverFullNotificationText(
+    pkg: String,
+    notification: Notification,
+    extras: Bundle,
+    title: String,
+    currentText: String,
+  ): String? {
+    val candidates = mutableListOf<String>()
+
+    // 1. Inspect non-standard string extras (some vendor/bank push SDKs attach full text there).
+    runCatching {
+      for (extraKey in extras.keySet()) {
+        if (STANDARD_EXTRA_KEYS.contains(extraKey)) continue
+        @Suppress("DEPRECATION")
+        val value = extras.get(extraKey) as? CharSequence ?: continue
+        val str = value.toString().trim()
+        if (str.length in 6..500 && !str.startsWith("http") && !str.startsWith("{") && !str.contains("android.app.")) {
+          candidates.add(str)
+        }
+      }
+    }
+
+    // 2. Inspect custom RemoteViews (bigContentView / contentView) when provided by bank apps.
+    @Suppress("DEPRECATION")
+    val views = listOfNotNull(notification.bigContentView, notification.contentView)
+    for (remoteViews in views) {
+      val extracted = extractTextFromRemoteViews(pkg, remoteViews)
+      if (extracted.isNotBlank()) {
+        candidates.add(extracted)
+      }
+    }
+
+    val best = candidates
+      .filter { it != title && it != currentText }
+      .maxByOrNull { candidate ->
+        val hasAmount = extractAmountMinor(candidate) != null || FOREIGN_AMOUNT_HINT_PATTERN.containsMatchIn(candidate)
+        val overlap = currentText.length >= 6 && candidate.contains(currentText.trimEnd('.', '…').take(12))
+        (if (hasAmount) 10_000 else 0) + (if (overlap) 1_000 else 0) + candidate.length
+      } ?: return null
+
+    val currentHasAmount = extractAmountMinor(currentText) != null || FOREIGN_AMOUNT_HINT_PATTERN.containsMatchIn(currentText)
+    val bestHasAmount = extractAmountMinor(best) != null || FOREIGN_AMOUNT_HINT_PATTERN.containsMatchIn(best)
+    if (bestHasAmount && !currentHasAmount) {
+      return if (best.contains(currentText.trimEnd('.', '…').take(10))) best else "$currentText\n$best".trim()
+    }
+    if (currentText.endsWith("...") || currentText.endsWith("…")) {
+      val prefix = currentText.trimEnd('.', '…')
+      if (prefix.length >= 6 && best.contains(prefix) && best.length > currentText.length + 2) {
+        return best
+      }
+    }
+    return null
+  }
+
+  private fun extractTextFromRemoteViews(pkg: String, remoteViews: RemoteViews): String {
+    return runCatching {
+      val pkgContext = createPackageContext(pkg, Context.CONTEXT_IGNORE_SECURITY)
+      val container = FrameLayout(pkgContext)
+      val inflated = remoteViews.apply(pkgContext, container)
+      val lines = mutableListOf<String>()
+      collectViewTexts(inflated, lines, 0)
+      lines.distinct().joinToString("\n").take(800)
+    }.getOrDefault("")
+  }
+
+  private fun collectViewTexts(view: View?, output: MutableList<String>, depth: Int) {
+    if (view == null || depth > 12 || output.size >= 30) return
+    if (view is TextView) {
+      val text = view.text?.toString()?.trim().orEmpty()
+      if (text.isNotBlank() && text.length <= 300) {
+        output.add(text)
+      }
+      return
+    }
+    if (view is ViewGroup) {
+      for (i in 0 until view.childCount) {
+        if (output.size >= 30) break
+        collectViewTexts(view.getChildAt(i), output, depth + 1)
+      }
+    }
+  }
+
   private fun extractAmountMinor(text: String): Long? {
     val match = AMOUNT_MINOR_PATTERN.find(text) ?: return null
     val raw = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }?.replace(",", "")
@@ -203,8 +330,20 @@ class PaymentNotificationListenerService : NotificationListenerService() {
       Regex("能量快成熟|绿色能量|蚂蚁庄园|小鸡|芝麻粒|炼金|自选股|自选资金流向|农场|浇水|施肥|快来收我|总资产收益更新提醒|总资产理财收益已更新")
     private val ALIPAY_PAYMENT_PATTERN =
       Regex("交易提醒|网商银行|支出|支付|付款|扣款|消费|退款|退货|还款|基金|定投|申购|赎回|买入|理财|余额宝|余利宝|转账|转入|转出|花呗|借呗|账单|收款")
+    private val STANDARD_EXTRA_KEYS = setOf(
+      Notification.EXTRA_TITLE,
+      Notification.EXTRA_TITLE_BIG,
+      Notification.EXTRA_TEXT,
+      Notification.EXTRA_BIG_TEXT,
+      Notification.EXTRA_SUB_TEXT,
+      Notification.EXTRA_SUMMARY_TEXT,
+      Notification.EXTRA_INFO_TEXT,
+      Notification.EXTRA_TEMPLATE,
+    )
+    private val FOREIGN_AMOUNT_HINT_PATTERN =
+      Regex("(?:USD|HKD|JPY|EUR|GBP|SGD|TWD|KRW|US\\\$|HK\\\$|NT\\\$|JP¥|美元|港币|日元|欧元|英镑|[\\\$€£])\\s*\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?", RegexOption.IGNORE_CASE)
     private val WECHAT_PAYMENT_PATTERN =
-      Regex("微信支付|微信收款|收付款|服务通知|银行|支付凭证|扣费|扣款|退款")
+      Regex("微信支付|微信收款|收付款|服务通知|银行|招商|工银|信用卡|支付凭证|扣费|扣款|退款|交易提醒|动账")
     private val SMS_BANK_PATTERN =
       Regex("银行|尾号|消费|支出|扣款|代扣|退款|退货|还款|人民币|美元|港币|日元|欧元|英镑|CNY|USD|HKD|JPY|EUR|GBP", RegexOption.IGNORE_CASE)
 

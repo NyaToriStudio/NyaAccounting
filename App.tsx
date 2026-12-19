@@ -26,6 +26,7 @@ import {
 import { parseAppDeepLink } from './src/domain/deepLink';
 import {
   parsePaymentEvent,
+  shouldRefineWithAi,
   shouldTryAiFallback,
 } from './src/domain/notificationParser';
 import { getAutoCaptureSettings } from './src/domain/settings';
@@ -143,15 +144,34 @@ function AppContent() {
       let aiFallbackCount = 0;
       for (const event of pendingEvents) {
         let result = parsePaymentEvent(event, defaultCurrency);
-        if (
-          !result &&
+        const canUseAi =
           autoSettings.aiFallbackEnabled &&
           currentSettings.ai.enabled &&
-          aiFallbackCount < 5 &&
-          shouldTryAiFallback(event, defaultCurrency)
-        ) {
+          aiFallbackCount < 5;
+        if (!result && canUseAi && shouldTryAiFallback(event, defaultCurrency)) {
           aiFallbackCount += 1;
           result = await parsePaymentEventWithAiFallback(event, currentSettings);
+        } else if (result && canUseAi && shouldRefineWithAi(event, result)) {
+          aiFallbackCount += 1;
+          const refined = await parsePaymentEventWithAiFallback(
+            event,
+            currentSettings,
+          );
+          if (
+            refined &&
+            (refined.kind !== result.kind || !refined.isPlaceholderMerchant)
+          ) {
+            result = {
+              ...result,
+              ...refined,
+              date: result.hasExplicitOccurredTime ? result.date : refined.date,
+              time: result.hasExplicitOccurredTime ? result.time : refined.time,
+              hasExplicitOccurredTime:
+                result.hasExplicitOccurredTime || refined.hasExplicitOccurredTime,
+              isEnrichmentOnly:
+                result.isEnrichmentOnly || refined.isEnrichmentOnly,
+            };
+          }
         }
         if (result) {
           parsed.push(result);
@@ -209,13 +229,30 @@ function AppContent() {
       const autoSettings = getAutoCaptureSettings(currentSettings);
       const defaultCurrency = currentSettings.currency;
       let parsed = parsePaymentEvent(event, defaultCurrency);
-      if (
-        !parsed &&
-        autoSettings.aiFallbackEnabled &&
-        currentSettings.ai.enabled &&
-        shouldTryAiFallback(event, defaultCurrency)
-      ) {
+      const canUseAi =
+        autoSettings.aiFallbackEnabled && currentSettings.ai.enabled;
+      if (!parsed && canUseAi && shouldTryAiFallback(event, defaultCurrency)) {
         parsed = await parsePaymentEventWithAiFallback(event, currentSettings);
+      } else if (parsed && canUseAi && shouldRefineWithAi(event, parsed)) {
+        const refined = await parsePaymentEventWithAiFallback(
+          event,
+          currentSettings,
+        );
+        if (
+          refined &&
+          (refined.kind !== parsed.kind || !refined.isPlaceholderMerchant)
+        ) {
+          parsed = {
+            ...parsed,
+            ...refined,
+            date: parsed.hasExplicitOccurredTime ? parsed.date : refined.date,
+            time: parsed.hasExplicitOccurredTime ? parsed.time : refined.time,
+            hasExplicitOccurredTime:
+              parsed.hasExplicitOccurredTime || refined.hasExplicitOccurredTime,
+            isEnrichmentOnly:
+              parsed.isEnrichmentOnly || refined.isEnrichmentOnly,
+          };
+        }
       }
       if (!parsed) {
         return;

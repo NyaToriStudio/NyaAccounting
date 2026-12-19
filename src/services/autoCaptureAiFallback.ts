@@ -74,6 +74,9 @@ export async function parsePaymentEventWithAiFallback(
     }
 
     const merchant = draft.merchant.trim() || '未知商户';
+    const isBillDetail =
+      event.source === 'accessibility' &&
+      /账单详情|交易详情|消费详情|刷卡详情/.test(event.title);
     return {
       eventId: event.id,
       source: event.source,
@@ -83,9 +86,12 @@ export async function parsePaymentEventWithAiFallback(
       currency: draft.currency,
       date: draft.date ?? todayLocal,
       time: draft.time ?? fallbackTime,
+      ...(draft.date && draft.time ? { hasExplicitOccurredTime: true } : {}),
       merchant,
       isPlaceholderMerchant: isPlaceholderMerchantName(merchant),
       ...(draft.description ? { description: draft.description } : {}),
+      ...(draft.categoryId ? { suggestedCategoryId: draft.categoryId } : {}),
+      ...(isBillDetail ? { isEnrichmentOnly: true } : {}),
       paymentChannel: draft.paymentChannel,
       ...(draft.fundingInstrument
         ? { fundingInstrument: draft.fundingInstrument }

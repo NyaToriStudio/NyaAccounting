@@ -422,6 +422,14 @@ export interface ParsedPaymentEvent {
   fundingInstrument?: FundingInstrument;
   thirdPartyChannelHint?: PaymentChannel;
   isSettlementNotice?: boolean;
+  /** True when date/time was parsed from an explicit transaction timestamp inside the bill. */
+  hasExplicitOccurredTime?: boolean;
+  /** Raw platform category label extracted from structured bill pages (e.g. 投资理财, 餐饮美食). */
+  platformCategory?: string;
+  /** Suggested app category derived from platformCategory when available. */
+  suggestedCategoryId?: CategoryId;
+  /** True when a real payment notification was truncated before the amount could be read. */
+  isAmountMissing?: boolean;
   /** True for bill detail captures that should enrich existing rows but never create new ones. */
   isEnrichmentOnly?: boolean;
   /** True for generic redacted deductions (e.g. Alipay "交易提醒：你有一笔XX元的支出"). */

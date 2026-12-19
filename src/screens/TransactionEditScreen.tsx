@@ -104,8 +104,12 @@ export function TransactionEditScreen({
   onDelete,
   onCancel,
 }: TransactionEditScreenProps) {
+  const isPendingMissingAmount =
+    transaction.status === 'pending' && transaction.amountMinor === 0;
   const [amount, setAmount] = useState(() =>
-    String(minorToMajor(transaction.amountMinor, transaction.currency)),
+    isPendingMissingAmount
+      ? ''
+      : String(minorToMajor(transaction.amountMinor, transaction.currency)),
   );
   const [currency, setCurrency] = useState(transaction.currency.toUpperCase());
   const [convertedAmount, setConvertedAmount] = useState(() =>
@@ -125,7 +129,9 @@ export function TransactionEditScreen({
   const [isUnexpected, setIsUnexpected] = useState(
     transaction.kind === 'expense' && transaction.isUnexpected === true,
   );
-  const [status, setStatus] = useState(transaction.status);
+  const [status, setStatus] = useState(
+    isPendingMissingAmount ? 'confirmed' : transaction.status,
+  );
   const [categoryId, setCategoryId] = useState(transaction.categoryId);
   const [subcategoryId, setSubcategoryId] = useState(
     transaction.subcategoryId ?? NO_SUBCATEGORY,

@@ -3,14 +3,17 @@ import {
   findSplitOrderMatch,
   toEpochSeconds,
 } from '../domain/autoMerge';
-import { getCategoryDefinition } from '../domain/categories';
+import { getCategoryDefinition, isCategoryId } from '../domain/categories';
 import {
   findMerchantCategory,
   isPlaceholderMerchantName,
 } from '../domain/merchantMemory';
 import { formatMoneyMinor } from '../domain/money';
 import { paymentChannelLabel } from '../domain/paymentChannels';
-import { findRecurringExpenseMatch } from '../domain/recurring';
+import {
+  findRecurringExpenseMatch,
+  findRecurringExpenseMatchByMerchant,
+} from '../domain/recurring';
 import { getAutoCaptureSettings } from '../domain/settings';
 import { getTransactionLocalTime } from '../domain/transactions';
 import type {
@@ -35,6 +38,8 @@ export interface PaymentSuppression {
 const SUPPRESSION_TTL_SEC = 10 * 60;
 const SUPPRESSION_MATCH_WINDOW_SEC = 5 * 60;
 const RETRO_ROLLBACK_WINDOW_SEC = 3 * 60;
+const RETRO_EXPLICIT_TIME_ROLLBACK_WINDOW_SEC = 10 * 60;
+const NON_EXPENSE_MERCHANT_HINT_PATTERN = /余额宝|余利宝|零钱通|基金|理财|定投|转账|还款/;
 
 export interface AutoCaptureBatchOptions {
   nowIso?: string;
@@ -162,18 +167,29 @@ export function applyAutoCaptureBatch(
             changed = true;
           }
         } else if (parsedSec !== null) {
-          // Backward rollback: e.g. Alipay "交易提醒" arrived 2-3s before "基金定投扣款成功".
+          // Backward rollback:
+          // 1) Live companion notice: e.g. Alipay "交易提醒" arrived 2-3s before "基金定投扣款成功".
+          // 2) Late-arrival bill detail with explicit creation time: e.g. 09:38 MYbank "支付宝支付30元"
+          //    automatically reverted when the user opens the 余额宝 bill detail hours later showing
+          //    "创建时间：09:37:41" + "账单分类：投资理财".
+          const rollbackWindow = parsed.hasExplicitOccurredTime
+            ? RETRO_EXPLICIT_TIME_ROLLBACK_WINDOW_SEC
+            : RETRO_ROLLBACK_WINDOW_SEC;
           let bestIdx = -1;
           let bestDiff = Number.POSITIVE_INFINITY;
           for (let i = 0; i < transactions.length; i += 1) {
             const tx = transactions[i];
+            const eligibleMerchant =
+              isPlaceholderMerchantName(tx.merchant) ||
+              (parsed.hasExplicitOccurredTime &&
+                NON_EXPENSE_MERCHANT_HINT_PATTERN.test(tx.merchant));
             if (
               tx.kind !== 'expense' ||
               tx.status !== 'confirmed' ||
               !tx.autoCaptured ||
               tx.amountMinor !== parsed.amountMinor ||
               tx.currency !== parsed.currency ||
-              !isPlaceholderMerchantName(tx.merchant) ||
+              !eligibleMerchant ||
               !isCompatibleSuppressionChannel(tx.paymentChannel, parsed.paymentChannel)
             ) {
               continue;
@@ -181,7 +197,7 @@ export function applyAutoCaptureBatch(
             const txSec = toEpochSeconds(tx.date, getTransactionLocalTime(tx));
             if (txSec === null) continue;
             const diff = Math.abs(parsedSec - txSec);
-            if (diff <= RETRO_ROLLBACK_WINDOW_SEC && diff < bestDiff) {
+            if (diff <= rollbackWindow && diff < bestDiff) {
               bestDiff = diff;
               bestIdx = i;
             }
@@ -194,13 +210,15 @@ export function applyAutoCaptureBatch(
           }
 
           // Forward suppression: block delayed companion notices (e.g. MYbank notice 30s later).
-          activeSuppressions.push({
-            kind: parsed.kind,
-            amountMinor: parsed.amountMinor,
-            currency: parsed.currency,
-            paymentChannel: parsed.paymentChannel,
-            epochSec: parsedSec,
-          });
+          if (!parsed.isEnrichmentOnly || Math.abs(nowSec - parsedSec) <= SUPPRESSION_TTL_SEC) {
+            activeSuppressions.push({
+              kind: parsed.kind,
+              amountMinor: parsed.amountMinor,
+              currency: parsed.currency,
+              paymentChannel: parsed.paymentChannel,
+              epochSec: parsedSec,
+            });
+          }
         }
       }
       skippedEventIds.push(parsed.eventId);
@@ -251,7 +269,31 @@ export function applyAutoCaptureBatch(
     });
     if (merged) {
       let mergedTx = merged.updated;
-      if (!mergedTx.recurringExpenseId && mergedTx.kind === 'expense') {
+      // Apply foreign currency estimation when a pending missing-amount record just gained a foreign amount.
+      if (
+        merged.upgradedFromPending &&
+        autoSettings.autoEstimateForeignCurrency &&
+        mergedTx.currency !== defaultCurrency &&
+        typeof mergedTx.convertedAmountMinor !== 'number' &&
+        options.convertForeignMinor
+      ) {
+        const estimated = options.convertForeignMinor(
+          mergedTx.amountMinor,
+          mergedTx.currency,
+          defaultCurrency,
+        );
+        if (estimated) {
+          mergedTx = {
+            ...mergedTx,
+            convertedCurrency: defaultCurrency,
+            convertedAmountMinor: estimated.convertedAmountMinor,
+            exchangeRate: estimated.exchangeRate,
+            conversionSource: 'estimated',
+            conversionUpdatedAt: nowIso,
+          };
+        }
+      }
+      if (!mergedTx.recurringExpenseId && mergedTx.kind === 'expense' && mergedTx.amountMinor > 0) {
         const recurring = findRecurringExpenseMatch(
           {
             amountMinor: mergedTx.amountMinor,
@@ -274,6 +316,58 @@ export function applyAutoCaptureBatch(
           };
         }
       }
+      // Re-classify using merchant memory or platform bill category when upgraded from default/placeholder.
+      if (
+        mergedTx.categoryId === current.settings.defaultCategoryId &&
+        !mergedTx.recurringExpenseId
+      ) {
+        const memorized = findMerchantCategory(
+          mergedTx.merchant,
+          current.merchantMemory,
+        );
+        if (memorized) {
+          mergedTx = {
+            ...mergedTx,
+            categoryId: memorized.categoryId,
+            ...(memorized.subcategoryId
+              ? { subcategoryId: memorized.subcategoryId }
+              : {}),
+          };
+        } else if (
+          parsed.suggestedCategoryId &&
+          isCategoryId(parsed.suggestedCategoryId, current.settings.categories)
+        ) {
+          mergedTx = {
+            ...mergedTx,
+            categoryId: parsed.suggestedCategoryId,
+          };
+        }
+      }
+      // Clear needsReview automatically once enrichment resolves a placeholder or pending record cleanly.
+      if (
+        mergedTx.needsReview &&
+        (merged.upgradedFromPending || merged.upgradedFromPlaceholder) &&
+        autoSettings.autoPostMode !== 'review_all' &&
+        mergedTx.status === 'confirmed' &&
+        mergedTx.amountMinor > 0 &&
+        !isPlaceholderMerchantName(mergedTx.merchant) &&
+        parsed.confidence >= 0.7
+      ) {
+        const effectiveMinor =
+          mergedTx.currency === defaultCurrency
+            ? mergedTx.amountMinor
+            : mergedTx.convertedCurrency === defaultCurrency
+              ? mergedTx.convertedAmountMinor
+              : undefined;
+        const exceedsThreshold =
+          typeof autoSettings.largeExpenseReviewThresholdMinor === 'number' &&
+          effectiveMinor !== undefined &&
+          effectiveMinor >= autoSettings.largeExpenseReviewThresholdMinor;
+        if (!exceedsThreshold) {
+          const { needsReview: _cleared, ...withoutReview } = mergedTx;
+          mergedTx = withoutReview;
+        }
+      }
       transactions[merged.index] = mergedTx;
       updated.push(mergedTx);
       changed = true;
@@ -283,6 +377,86 @@ export function applyAutoCaptureBatch(
     // Bill detail captures only enrich existing records; never create a new transaction.
     if (parsed.isEnrichmentOnly) {
       skippedEventIds.push(parsed.eventId);
+      continue;
+    }
+
+    // Handle truncated/missing-amount notifications (e.g. 掌上生活 "您在GOOGLE *GOOGLE*ONE ...有一笔...").
+    // Never silently drop them: either backfill from a uniquely matching recurring expense (for review)
+    // or create a pending 0-amount review entry that won't skew budget totals until completed.
+    if (parsed.isAmountMissing) {
+      const recurringByMerchant =
+        parsed.kind === 'expense'
+          ? findRecurringExpenseMatchByMerchant(
+              { merchant: parsed.merchant, description: parsed.description },
+              current.recurringExpenses,
+            )
+          : null;
+      const memorized = findMerchantCategory(
+        parsed.merchant,
+        current.merchantMemory,
+      );
+      const amountMinor = recurringByMerchant ? recurringByMerchant.amountMinor : 0;
+      const currency = recurringByMerchant ? recurringByMerchant.currency : parsed.currency;
+      const estimatedConversion =
+        recurringByMerchant &&
+        autoSettings.autoEstimateForeignCurrency &&
+        currency !== defaultCurrency &&
+        options.convertForeignMinor
+          ? options.convertForeignMinor(amountMinor, currency, defaultCurrency)
+          : null;
+      let tx: Transaction = {
+        schemaVersion: 1,
+        id: createId(),
+        kind: parsed.kind,
+        status: recurringByMerchant ? 'confirmed' : 'pending',
+        amountMinor,
+        currency,
+        date: parsed.date,
+        time: parsed.time,
+        merchant: parsed.merchant,
+        ...(parsed.description ? { description: parsed.description } : {}),
+        categoryId:
+          recurringByMerchant?.categoryId ??
+          memorized?.categoryId ??
+          current.settings.defaultCategoryId,
+        ...(recurringByMerchant?.subcategoryId ?? memorized?.subcategoryId
+          ? {
+              subcategoryId:
+                recurringByMerchant?.subcategoryId ?? memorized?.subcategoryId,
+            }
+          : {}),
+        paymentChannel: parsed.paymentChannel,
+        ...(parsed.fundingInstrument
+          ? { fundingInstrument: parsed.fundingInstrument }
+          : {}),
+        ...(recurringByMerchant
+          ? { recurringExpenseId: recurringByMerchant.id }
+          : {}),
+        note: recurringByMerchant
+          ? '原通知金额被截断，已按固定支出预设金额暂记，请核对。'
+          : '原通知金额被截断，请补充金额（或打开原账单详情自动补全）。',
+        tags: [],
+        source: parsed.source,
+        sourceFingerprint: parsed.fingerprint,
+        autoCaptured: true,
+        needsReview: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        ...(recurringByMerchant ? { confirmedAt: nowIso } : {}),
+      };
+      if (estimatedConversion) {
+        tx = {
+          ...tx,
+          convertedCurrency: defaultCurrency,
+          convertedAmountMinor: estimatedConversion.convertedAmountMinor,
+          exchangeRate: estimatedConversion.exchangeRate,
+          conversionSource: 'estimated',
+          conversionUpdatedAt: nowIso,
+        };
+      }
+      transactions = [tx, ...transactions];
+      created.push(tx);
+      changed = true;
       continue;
     }
 
@@ -345,9 +519,16 @@ export function applyAutoCaptureBatch(
       current.merchantMemory,
     );
 
+    const suggestedCategoryId =
+      parsed.suggestedCategoryId &&
+      isCategoryId(parsed.suggestedCategoryId, current.settings.categories)
+        ? parsed.suggestedCategoryId
+        : undefined;
+
     const categoryId =
       recurringMatch?.categoryId ??
       memorizedCategory?.categoryId ??
+      suggestedCategoryId ??
       current.settings.defaultCategoryId;
     const subcategoryId =
       recurringMatch?.subcategoryId ?? memorizedCategory?.subcategoryId;
@@ -402,10 +583,16 @@ export function applyAutoCaptureBatch(
       effectiveDefaultMinor !== undefined &&
       effectiveDefaultMinor >= autoSettings.largeExpenseReviewThresholdMinor;
 
+    const missingMerchantInfo =
+      parsed.kind === 'expense' &&
+      !recurringMatch &&
+      (parsed.isPlaceholderMerchant || isPlaceholderMerchantName(parsed.merchant));
+
     if (
       autoSettings.autoPostMode === 'review_all' ||
       exceedsThreshold ||
-      parsed.confidence < 0.7
+      parsed.confidence < 0.7 ||
+      missingMerchantInfo
     ) {
       tx = { ...tx, needsReview: true };
     }
@@ -437,9 +624,6 @@ export function formatAutoCapturedNotification(
     transaction.categoryId,
     dataset.settings.categories,
   );
-  const amount = formatMoneyMinor(transaction.amountMinor, transaction.currency);
-  const prefix = transaction.kind === 'refund' ? '已记退款' : '已记';
-  const title = `${prefix} ${category?.shortLabel ?? '支出'} ${amount}`;
   const channel = paymentChannelLabel(
     transaction.paymentChannel,
     dataset.settings.paymentChannels,
@@ -447,6 +631,21 @@ export function formatAutoCapturedNotification(
   const instrument = transaction.fundingInstrument?.last4
     ? `${transaction.fundingInstrument.issuer ?? ''}(${transaction.fundingInstrument.last4})`
     : transaction.fundingInstrument?.issuer;
+
+  if (transaction.status === 'pending' && transaction.amountMinor === 0) {
+    return {
+      title: `待补金额 · ${transaction.merchant}`,
+      body: [
+        '原通知金额被截断',
+        instrument ? `${channel} · ${instrument}` : channel,
+        '点此补充',
+      ].join(' · '),
+    };
+  }
+
+  const amount = formatMoneyMinor(transaction.amountMinor, transaction.currency);
+  const prefix = transaction.kind === 'refund' ? '已记退款' : '已记';
+  const title = `${prefix} ${category?.shortLabel ?? '支出'} ${amount}`;
   const converted =
     transaction.convertedCurrency &&
     typeof transaction.convertedAmountMinor === 'number'
@@ -456,6 +655,7 @@ export function formatAutoCapturedNotification(
     transaction.merchant,
     instrument ? `${channel} · ${instrument}` : channel,
     converted,
+    transaction.needsReview ? '待补全' : null,
   ]
     .filter(Boolean)
     .join(' · ');

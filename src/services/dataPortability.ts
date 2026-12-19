@@ -223,7 +223,9 @@ function validateTransaction(
   expectString(transaction.id, `${path}.id`, { maximumLength: 200 });
   expectEnum(transaction.kind, transactionKinds, `${path}.kind`);
   expectEnum(transaction.status, transactionStatuses, `${path}.status`);
-  expectSafeInteger(transaction.amountMinor, `${path}.amountMinor`, { minimum: 1 });
+  expectSafeInteger(transaction.amountMinor, `${path}.amountMinor`, {
+    minimum: transaction.status === 'pending' ? 0 : 1,
+  });
   expectString(transaction.currency, `${path}.currency`, { maximumLength: 16 });
   expectOptionalSafeInteger(
     transaction.convertedAmountMinor,

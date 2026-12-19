@@ -13,6 +13,7 @@ const GENERIC_BANK_CROSS_CHANNEL_WINDOW_SEC = 3 * 60;
 const SPLIT_ORDER_WINDOW_SEC = 3 * 60;
 const ENRICHMENT_PLACEHOLDER_WINDOW_SEC = 24 * 60 * 60;
 const ENRICHMENT_CONCRETE_WINDOW_SEC = 10 * 60;
+const ENRICHMENT_EXPLICIT_TIME_WINDOW_SEC = 10 * 60;
 const CROSS_CURRENCY_EXPENSE_WINDOW_SEC = 10 * 60;
 const REFUND_MERGE_WINDOW_SEC = 5 * 24 * 60 * 60;
 const SETTLEMENT_WINDOW_SEC = 5 * 24 * 60 * 60;
@@ -179,6 +180,30 @@ function computeRate(
   return Number((convMajor / origMajor).toFixed(6));
 }
 
+function hasMerchantOverlap(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false;
+  if (isGoogleRelated(left) && isGoogleRelated(right)) return true;
+  const a = left.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const b = right.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  if (a.length < 3 || b.length < 3) return false;
+  return a === b || a.includes(b) || b.includes(a);
+}
+
+function sameIssuer(
+  a: FundingInstrument | undefined,
+  b: FundingInstrument | undefined,
+): boolean {
+  return Boolean(a?.issuer && b?.issuer && a.issuer === b.issuer);
+}
+
+function stripAutoTruncatedNote(note: string | undefined): string | undefined {
+  if (!note) return undefined;
+  const cleaned = note
+    .replace(/原通知金额被截断[^。\n]*。?/g, '')
+    .trim();
+  return cleaned || undefined;
+}
+
 export interface AutoMergeOptions {
   /** Optional converter to estimate convertedMinor for an incoming foreign event before matching. */
   estimateConvertedMinor?: (
@@ -193,19 +218,113 @@ export function findAndMergeParsedEvent(
   transactions: readonly Transaction[],
   nowIso: string,
   options: AutoMergeOptions = {},
-): { index: number; updated: Transaction } | null {
+): { index: number; updated: Transaction; upgradedFromPending?: boolean; upgradedFromPlaceholder?: boolean } | null {
   if (parsed.kind !== 'expense' && parsed.kind !== 'refund') {
     return null;
   }
 
   for (let index = 0; index < transactions.length; index += 1) {
     const existing = transactions[index];
-    if (existing.kind !== parsed.kind || existing.status !== 'confirmed') {
+    if (existing.kind !== parsed.kind) {
       continue;
     }
 
     const diffSec = secondsApart(parsed, existing);
     if (diffSec === null) {
+      continue;
+    }
+
+    const channelOverlap = hasThirdPartyOverlap(parsed, existing);
+    const merchantOverlap =
+      hasMerchantOverlap(parsed.merchant, existing.merchant) ||
+      hasMerchantOverlap(parsed.merchant, existing.description);
+
+    // -1. Complete event arriving to fulfill an earlier pending truncated/missing-amount record.
+    if (
+      existing.status === 'pending' &&
+      existing.amountMinor === 0 &&
+      !parsed.isAmountMissing &&
+      parsed.amountMinor > 0 &&
+      !hasConflictingCard(existing.fundingInstrument, parsed.fundingInstrument)
+    ) {
+      const withinWindow = parsed.hasExplicitOccurredTime
+        ? diffSec <= ENRICHMENT_EXPLICIT_TIME_WINDOW_SEC
+        : diffSec <= ENRICHMENT_PLACEHOLDER_WINDOW_SEC;
+      const sameSourceHint =
+        merchantOverlap ||
+        channelOverlap ||
+        (sameIssuer(existing.fundingInstrument, parsed.fundingInstrument) &&
+          diffSec <= 15 * 60);
+      if (withinWindow && sameSourceHint) {
+        const nextNote = stripAutoTruncatedNote(existing.note);
+        const { note: _oldNote, ...restExisting } = existing;
+        const nextMerchant = pickBetterMerchant(
+          existing.merchant,
+          parsed.merchant,
+          parsed.isPlaceholderMerchant,
+        );
+        return {
+          index,
+          upgradedFromPending: true,
+          updated: {
+            ...restExisting,
+            status: 'confirmed',
+            amountMinor: parsed.amountMinor,
+            currency: parsed.currency,
+            merchant: nextMerchant,
+            ...(parsed.description
+              ? { description: parsed.description }
+              : existing.description
+                ? { description: existing.description }
+                : {}),
+            ...(nextNote ? { note: nextNote } : {}),
+            paymentChannel:
+              parsed.role === 'frontend' && parsed.paymentChannel !== 'unknown'
+                ? parsed.paymentChannel
+                : existing.paymentChannel,
+            fundingInstrument: mergeFundingInstruments(
+              existing.fundingInstrument,
+              parsed.fundingInstrument,
+            ),
+            mergedSourceFingerprints: appendFingerprint(existing, parsed.fingerprint),
+            confirmedAt: nowIso,
+            updatedAt: nowIso,
+          },
+        };
+      }
+      continue;
+    }
+
+    if (existing.status !== 'confirmed') {
+      continue;
+    }
+
+    // -0.5. Incoming truncated/missing-amount notification: absorb into an already-captured
+    // complete transaction for the same merchant/channel within ±10 min instead of duplicating.
+    if (parsed.isAmountMissing) {
+      if (
+        diffSec <= CROSS_CURRENCY_EXPENSE_WINDOW_SEC &&
+        !hasConflictingCard(existing.fundingInstrument, parsed.fundingInstrument) &&
+        (merchantOverlap || channelOverlap)
+      ) {
+        return {
+          index,
+          updated: {
+            ...existing,
+            merchant: pickBetterMerchant(
+              existing.merchant,
+              parsed.merchant,
+              parsed.isPlaceholderMerchant,
+            ),
+            fundingInstrument: mergeFundingInstruments(
+              existing.fundingInstrument,
+              parsed.fundingInstrument,
+            ),
+            mergedSourceFingerprints: appendFingerprint(existing, parsed.fingerprint),
+            updatedAt: nowIso,
+          },
+        };
+      }
       continue;
     }
 
@@ -268,28 +387,34 @@ export function findAndMergeParsedEvent(
       }
     }
 
-    const channelOverlap = hasThirdPartyOverlap(parsed, existing);
-
     // 0. Enrichment-only capture (e.g. bill detail page): only update existing record.
     if (parsed.isEnrichmentOnly) {
       if (
         sameAmount &&
-        (channelOverlap || existing.paymentChannel === parsed.paymentChannel) &&
+        (channelOverlap ||
+          existing.paymentChannel === parsed.paymentChannel ||
+          sameIssuer(existing.fundingInstrument, parsed.fundingInstrument)) &&
         !hasConflictingCard(existing.fundingInstrument, parsed.fundingInstrument)
       ) {
-        const windowSec = isPlaceholderMerchantName(existing.merchant)
-          ? ENRICHMENT_PLACEHOLDER_WINDOW_SEC
-          : ENRICHMENT_CONCRETE_WINDOW_SEC;
+        const windowSec = parsed.hasExplicitOccurredTime
+          ? ENRICHMENT_EXPLICIT_TIME_WINDOW_SEC
+          : isPlaceholderMerchantName(existing.merchant)
+            ? ENRICHMENT_PLACEHOLDER_WINDOW_SEC
+            : ENRICHMENT_CONCRETE_WINDOW_SEC;
         if (diffSec <= windowSec) {
+          const wasPlaceholder = isPlaceholderMerchantName(existing.merchant);
+          const nextMerchant = pickBetterMerchant(
+            existing.merchant,
+            parsed.merchant,
+            parsed.isPlaceholderMerchant,
+          );
           return {
             index,
+            upgradedFromPlaceholder:
+              wasPlaceholder && !isPlaceholderMerchantName(nextMerchant),
             updated: {
               ...existing,
-              merchant: pickBetterMerchant(
-                existing.merchant,
-                parsed.merchant,
-                parsed.isPlaceholderMerchant,
-              ),
+              merchant: nextMerchant,
               ...(parsed.description
                 ? { description: parsed.description }
                 : existing.description
@@ -350,19 +475,23 @@ export function findAndMergeParsedEvent(
                 : GENERIC_BANK_CROSS_CHANNEL_WINDOW_SEC;
 
       if ((isAssistPair || isCrossChannel || isGenericBankPair) && diffSec <= allowedWindow) {
+        const wasPlaceholder = isPlaceholderMerchantName(existing.merchant);
+        const nextMerchant = pickBetterMerchant(
+          existing.merchant,
+          parsed.merchant,
+          parsed.isPlaceholderMerchant,
+        );
         const paymentChannel =
           parsed.role === 'frontend' && parsed.paymentChannel !== 'unknown'
             ? parsed.paymentChannel
             : existing.paymentChannel;
         return {
           index,
+          upgradedFromPlaceholder:
+            wasPlaceholder && !isPlaceholderMerchantName(nextMerchant),
           updated: {
             ...existing,
-            merchant: pickBetterMerchant(
-              existing.merchant,
-              parsed.merchant,
-              parsed.isPlaceholderMerchant,
-            ),
+            merchant: nextMerchant,
             ...(existing.description || parsed.description
               ? { description: existing.description || parsed.description }
               : {}),
