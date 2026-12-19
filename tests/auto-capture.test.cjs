@@ -690,8 +690,8 @@ describe('real-world Alipay / MYbank / fund DCA regressions', () => {
   });
 
   test('parses YuEBao bill detail with real timestamp & platform category and rolls back misclassified expense hours later', () => {
-    const deductTime = Date.parse('2026-12-19T09:38:15+08:00');
-    const viewTime = Date.parse('2026-12-19T11:42:37+08:00');
+    const deductTime = new Date(2026, 11, 19, 9, 38, 15).getTime();
+    const viewTime = new Date(2026, 11, 19, 11, 42, 37).getTime();
 
     const mybankNotice = domain.parsePaymentEvent({
       id: 'yb1',
@@ -734,8 +734,8 @@ describe('real-world Alipay / MYbank / fund DCA regressions', () => {
   });
 
   test('captures truncated CMB Google One push as pending review and upgrades via bill detail or recurring match', () => {
-    const pushTime = Date.parse('2026-12-19T18:08:12+08:00');
-    const viewTime = Date.parse('2026-12-19T18:35:00+08:00');
+    const pushTime = new Date(2026, 11, 19, 18, 8, 12).getTime();
+    const viewTime = new Date(2026, 11, 19, 18, 35, 0).getTime();
 
     const truncated = domain.parsePaymentEvent({
       id: 'gp_trunc_1',
@@ -825,8 +825,8 @@ describe('real-world Alipay / MYbank / fund DCA regressions', () => {
   });
 
   test('flags placeholder lunch deduction for review and auto-categorizes + clears review upon structured bill detail enrichment', () => {
-    const lunchTime = Date.parse('2026-12-19T13:34:37+08:00');
-    const eveningView = Date.parse('2026-12-19T20:15:00+08:00');
+    const lunchTime = new Date(2026, 11, 19, 13, 34, 37).getTime();
+    const eveningView = new Date(2026, 11, 19, 20, 15, 0).getTime();
 
     const alipay = domain.parsePaymentEvent({
       id: 'ln1',
