@@ -48,7 +48,9 @@ export function UpdateBanner({
         <View style={[styles.copy, isWide && styles.copyWide]}>
           <Text style={[styles.title, { color: theme.colors.text }]}>有新版本可用</Text>
           <Text style={[styles.detail, { color: theme.colors.textMuted }]}>
-            {release ? `GitHub Release v${release.version}` : '应用代码更新已下载'}
+            {release
+              ? `${release.prerelease ? 'Beta 测试版' : 'GitHub Release'} v${release.version}`
+              : '应用代码更新已下载'}
             {otaAvailable ? '，可立即应用' : ''}
           </Text>
           {error ? (

@@ -1,6 +1,7 @@
 import {
   AI_REASONING_EFFORTS,
   AUTO_POST_MODES,
+  UPDATE_CHANNELS,
   type AiSettings,
   type AppSettings,
   type AutoCaptureSettings,
@@ -9,6 +10,7 @@ import {
   type CategoryId,
   type PaymentChannelDefinition,
   type PaymentChannel,
+  type UpdateChannel,
 } from './types';
 import {
   CATEGORY_DEFINITIONS,
@@ -223,6 +225,13 @@ export function getAutoCaptureSettings(
   return normalizeAutoCaptureSettings(settings.autoCapture);
 }
 
+function normalizeUpdateChannel(value: unknown): UpdateChannel | undefined {
+  return typeof value === 'string' &&
+    (UPDATE_CHANNELS as readonly string[]).includes(value)
+    ? (value as UpdateChannel)
+    : undefined;
+}
+
 export function createDefaultAppSettings(
   patch: AppSettingsPatch = {},
 ): AppSettings {
@@ -236,8 +245,9 @@ export function createDefaultAppSettings(
   )
     ? patch.defaultCategoryId
     : fallbackCategoryId(categories);
+  const updateChannel = normalizeUpdateChannel(patch.updateChannel);
 
-  return {
+  const settings: AppSettings = {
     ...DEFAULT_APP_SETTINGS,
     ...patch,
     schemaVersion: 1,
@@ -254,6 +264,12 @@ export function createDefaultAppSettings(
     },
     autoCapture: normalizeAutoCaptureSettings(patch.autoCapture),
   };
+  if (updateChannel) {
+    settings.updateChannel = updateChannel;
+  } else {
+    delete settings.updateChannel;
+  }
+  return settings;
 }
 
 export function normalizeAppSettings(input: unknown): AppSettings {
@@ -284,6 +300,7 @@ export function normalizeAppSettings(input: unknown): AppSettings {
     paymentChannels.some((item) => item.id === record.defaultPaymentChannel)
       ? (record.defaultPaymentChannel as PaymentChannel)
       : DEFAULT_APP_SETTINGS.defaultPaymentChannel;
+  const updateChannel = normalizeUpdateChannel(record.updateChannel);
 
   return {
     schemaVersion: 1,
@@ -324,6 +341,7 @@ export function normalizeAppSettings(input: unknown): AppSettings {
       record.theme === 'light' || record.theme === 'dark'
         ? record.theme
         : 'system',
+    ...(updateChannel ? { updateChannel } : {}),
     deleteRawSourcesAfterConfirmation:
       typeof record.deleteRawSourcesAfterConfirmation === 'boolean'
         ? record.deleteRawSourcesAfterConfirmation

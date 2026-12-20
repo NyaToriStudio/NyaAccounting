@@ -118,6 +118,23 @@ describe('settings normalization', () => {
       '工作工具',
     );
   });
+
+  test('preserves explicit updateChannel and keeps unset/invalid channels undefined for smart defaults', () => {
+    const unset = domain.normalizeAppSettings({ ai: {} });
+    const stable = domain.normalizeAppSettings({ updateChannel: 'stable', ai: {} });
+    const beta = domain.normalizeAppSettings({ updateChannel: 'beta', ai: {} });
+    const invalid = domain.normalizeAppSettings({ updateChannel: 'nightly', ai: {} });
+    const createdDefault = domain.createDefaultAppSettings();
+    const createdBeta = domain.createDefaultAppSettings({ updateChannel: 'beta' });
+
+    assert.equal(unset.updateChannel, undefined);
+    assert.equal('updateChannel' in unset, false);
+    assert.equal(stable.updateChannel, 'stable');
+    assert.equal(beta.updateChannel, 'beta');
+    assert.equal(invalid.updateChannel, undefined);
+    assert.equal(createdDefault.updateChannel, undefined);
+    assert.equal(createdBeta.updateChannel, 'beta');
+  });
 });
 
 describe('concurrency helpers', () => {

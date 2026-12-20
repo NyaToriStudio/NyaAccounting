@@ -444,6 +444,10 @@ export interface ParsedPaymentEvent {
   parserId: string;
 }
 
+export const UPDATE_CHANNELS = ['stable', 'beta'] as const;
+
+export type UpdateChannel = (typeof UPDATE_CHANNELS)[number];
+
 export interface AppSettings {
   schemaVersion: 1;
   currency: CurrencyCode;
@@ -460,6 +464,7 @@ export interface AppSettings {
   defaultFundingInstrument?: FundingInstrument;
   firstDayOfWeek: 0 | 1;
   theme: 'system' | 'light' | 'dark';
+  updateChannel?: UpdateChannel;
   deleteRawSourcesAfterConfirmation: boolean;
   ai: AiSettings;
   autoCapture?: AutoCaptureSettings;

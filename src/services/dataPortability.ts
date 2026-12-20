@@ -13,6 +13,7 @@ import {
   TRANSACTION_KINDS,
   TRANSACTION_SOURCES,
   TRANSACTION_STATUSES,
+  UPDATE_CHANNELS,
 } from '../domain/types';
 import type {
   AppSettings,
@@ -37,6 +38,7 @@ const transactionSources = new Set<string>(TRANSACTION_SOURCES);
 const transactionStatuses = new Set<string>(TRANSACTION_STATUSES);
 const conversionSources = new Set<string>(CONVERSION_SOURCES);
 const autoPostModes = new Set<string>(AUTO_POST_MODES);
+const updateChannels = new Set<string>(UPDATE_CHANNELS);
 
 type BackupEnvelopeV1 = {
   format: typeof DATASET_BACKUP_FORMAT;
@@ -513,6 +515,13 @@ function validateSettings(value: unknown): AppSettings {
     settings.theme !== 'dark'
   ) {
     validationError(`${path}.theme`, '主题值无效。');
+  }
+  if (settings.updateChannel !== undefined) {
+    expectEnum(
+      settings.updateChannel,
+      updateChannels,
+      `${path}.updateChannel`,
+    );
   }
   expectBoolean(
     settings.deleteRawSourcesAfterConfirmation,

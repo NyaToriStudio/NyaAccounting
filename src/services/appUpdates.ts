@@ -3,16 +3,28 @@ import { Linking, Platform } from 'react-native';
 
 import {
   compareVersions,
+  defaultUpdateChannelForVersion,
+  isReleaseNewer,
   isValidGitHubRepository,
   parseGitHubRelease,
+  resolveUpdateChannel,
+  selectGitHubRelease,
+  updateChannelLabel,
   type GitHubReleaseInfo,
+  type UpdateChannel,
 } from './updateManifest';
 import { canRequestPackageInstalls } from './appInstallation';
 
 const currentVersion = Constants.expoConfig?.version ?? '0.0.0';
 
+const GITHUB_REQUEST_HEADERS = {
+  Accept: 'application/vnd.github+json',
+  'User-Agent': 'NyaAccounting',
+};
+
 export type AppUpdateCheckResult = {
   currentVersion: string;
+  channel: UpdateChannel;
   repository: string | null;
   githubRelease: GitHubReleaseInfo | null;
   githubError: string | null;
@@ -33,17 +45,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '未知更新错误。';
 }
 
-async function checkGitHubRelease(
-  repository: string,
-): Promise<GitHubReleaseInfo> {
+async function fetchGitHubReleaseList(repository: string): Promise<unknown> {
   const response = await fetch(
-    `https://api.github.com/repos/${repository}/releases/latest`,
-    {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'NyaAccounting',
-      },
-    },
+    `https://api.github.com/repos/${repository}/releases?per_page=30`,
+    { headers: GITHUB_REQUEST_HEADERS },
   );
   if (!response.ok) {
     throw new Error(
@@ -52,7 +57,43 @@ async function checkGitHubRelease(
         : `GitHub 更新检查失败（${response.status}）。`,
     );
   }
-  return parseGitHubRelease(await response.json());
+  return response.json();
+}
+
+async function checkGitHubRelease(
+  repository: string,
+  channel: UpdateChannel,
+): Promise<GitHubReleaseInfo> {
+  if (channel === 'beta') {
+    const releases = await fetchGitHubReleaseList(repository);
+    const selected = selectGitHubRelease(releases, 'beta');
+    if (!selected) {
+      throw new Error('GitHub 仓库尚未发布可用的 Release。');
+    }
+    return selected;
+  }
+
+  const response = await fetch(
+    `https://api.github.com/repos/${repository}/releases/latest`,
+    { headers: GITHUB_REQUEST_HEADERS },
+  );
+  if (response.ok) {
+    const payload: unknown = await response.json();
+    try {
+      return parseGitHubRelease(payload, { channel: 'stable' });
+    } catch {
+      const releases = await fetchGitHubReleaseList(repository);
+      const selected = selectGitHubRelease(releases, 'stable');
+      if (!selected) {
+        throw new Error('GitHub 仓库尚未发布稳定版 Release。');
+      }
+      return selected;
+    }
+  }
+  if (response.status === 404) {
+    throw new Error('GitHub 仓库尚未发布稳定版 Release。');
+  }
+  throw new Error(`GitHub 更新检查失败（${response.status}）。`);
 }
 
 async function checkExpoUpdate(): Promise<boolean> {
@@ -67,7 +108,10 @@ async function checkExpoUpdate(): Promise<boolean> {
   return result.isAvailable;
 }
 
-export async function checkForAppUpdates(): Promise<AppUpdateCheckResult> {
+export async function checkForAppUpdates(
+  preferredChannel?: UpdateChannel | null,
+): Promise<AppUpdateCheckResult> {
+  const channel = resolveUpdateChannel(preferredChannel, currentVersion);
   const repository = configuredRepository();
   let githubRelease: GitHubReleaseInfo | null = null;
   let githubError: string | null = null;
@@ -76,7 +120,7 @@ export async function checkForAppUpdates(): Promise<AppUpdateCheckResult> {
 
   if (repository) {
     try {
-      githubRelease = await checkGitHubRelease(repository);
+      githubRelease = await checkGitHubRelease(repository, channel);
     } catch (error) {
       githubError = errorMessage(error);
     }
@@ -90,6 +134,7 @@ export async function checkForAppUpdates(): Promise<AppUpdateCheckResult> {
 
   return {
     currentVersion,
+    channel,
     repository,
     githubRelease,
     githubError,
@@ -102,7 +147,7 @@ export function isGitHubReleaseNewer(
   release: GitHubReleaseInfo | null,
   version = currentVersion,
 ): boolean {
-  return Boolean(release && compareVersions(release.version, version) > 0);
+  return isReleaseNewer(release, version);
 }
 
 export async function downloadAndInstallGitHubApk(
@@ -147,6 +192,10 @@ export async function downloadAndInstallGitHubApk(
       },
     },
   );
+  if (downloaded.status < 200 || downloaded.status >= 300) {
+    await FileSystem.deleteAsync(fileUri, { idempotent: true });
+    throw new Error(`APK 下载失败（${downloaded.status}）。`);
+  }
   const contentUri = await FileSystem.getContentUriAsync(downloaded.uri);
   await IntentLauncher.startActivityAsync('android.intent.action.VIEW', {
     data: contentUri,
@@ -180,4 +229,11 @@ export async function openGitHubReleasePage(
   await Linking.openURL(url);
 }
 
-export { currentVersion as CURRENT_APP_VERSION };
+export {
+  compareVersions,
+  currentVersion as CURRENT_APP_VERSION,
+  defaultUpdateChannelForVersion,
+  resolveUpdateChannel,
+  updateChannelLabel,
+};
+export type { GitHubReleaseInfo, UpdateChannel };

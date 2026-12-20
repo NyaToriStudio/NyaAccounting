@@ -54,6 +54,7 @@ import {
   consumePendingScreenCaptures,
   consumePendingScreenCaptureError,
   convertAmountMinor,
+  CURRENT_APP_VERSION,
   downloadAndInstallGitHubApk,
   formatAutoCapturedNotification,
   getCachedExchangeRates,
@@ -62,6 +63,7 @@ import {
   peekPendingAutoCaptureUndos,
   peekPendingPaymentEvents,
   refreshExchangeRatesIfStale,
+  resolveUpdateChannel,
   showAutoCapturedNotification,
   subscribeAutoCaptureEditRequest,
   subscribePendingAutoCapture,
@@ -371,13 +373,21 @@ function AppContent() {
     };
   }, [hydrated]);
 
+  const effectiveUpdateChannel = resolveUpdateChannel(
+    dataset.settings.updateChannel,
+    CURRENT_APP_VERSION,
+  );
+
   useEffect(() => {
     if (!hydrated) {
       return;
     }
     let active = true;
+    setUpdateCheck(null);
+    setUpdateError(null);
+    setUpdateDismissed(false);
     const checkUpdates = () =>
-      checkForAppUpdates()
+      checkForAppUpdates(effectiveUpdateChannel)
         .then((result) => {
           if (active) {
             setUpdateCheck(result);
@@ -399,7 +409,7 @@ function AppContent() {
       active = false;
       subscription.remove();
     };
-  }, [hydrated]);
+  }, [hydrated, effectiveUpdateChannel]);
   const activeTab =
     [...routes]
       .reverse()

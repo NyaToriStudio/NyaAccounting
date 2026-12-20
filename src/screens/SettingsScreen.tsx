@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
 } from 'react';
@@ -21,11 +22,12 @@ import { Ionicons } from '@expo/vector-icons';
 import { createDemoDataset } from '../domain/demoData';
 import { majorToMinor, minorToMajor } from '../domain/money';
 import { getAutoCaptureSettings } from '../domain/settings';
-import type { AiReasoningEffort } from '../domain/types';
+import type { AiReasoningEffort, UpdateChannel } from '../domain/types';
 import {
   API_KEY_STORAGE,
   applyExpoUpdate,
   checkForAppUpdates,
+  compareVersions,
   createCapabilityAwareAiService,
   deleteApiKey,
   downloadAndInstallGitHubApk,
@@ -33,6 +35,7 @@ import {
   getApiKey,
   getReasoningEffortSupport,
   pickDatasetBackup,
+  resolveUpdateChannel,
   saveApiKey,
   type ReasoningEffortSupport,
   isCurrentScreenCaptureEnabled,
@@ -50,6 +53,7 @@ import {
   startScreenCaptureOverlay,
   stopScreenCaptureOverlay,
   getPendingScreenCaptureCount,
+  updateChannelLabel,
   CURRENT_APP_VERSION,
 } from '../services';
 import type { AppUpdateCheckResult } from '../services';
@@ -67,10 +71,29 @@ import { VOICE_CAPTURE_ENABLED } from '../config/features';
 
 type ThemeChoice = 'system' | 'light' | 'dark';
 
+function isAheadOfRelease(
+  release: AppUpdateCheckResult['githubRelease'],
+  currentVersion: string,
+): boolean {
+  if (!release) {
+    return false;
+  }
+  try {
+    return compareVersions(release.version, currentVersion) < 0;
+  } catch {
+    return false;
+  }
+}
+
 const themeOptions: Array<ChoiceOption<ThemeChoice>> = [
   { value: 'system', label: '跟随系统' },
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '深色' },
+];
+
+const updateChannelOptions: Array<ChoiceOption<UpdateChannel>> = [
+  { value: 'stable', label: '稳定版' },
+  { value: 'beta', label: 'Beta 版' },
 ];
 
 const reasoningOptions: Array<ChoiceOption<AiReasoningEffort>> = [
@@ -274,6 +297,11 @@ export function SettingsScreen({
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [applyingOta, setApplyingOta] = useState(false);
+  const updateCheckRequestIdRef = useRef(0);
+  const effectiveUpdateChannel = resolveUpdateChannel(
+    settings.updateChannel,
+    CURRENT_APP_VERSION,
+  );
   const [notice, setNotice] = useState<{
     tone: 'info' | 'success' | 'warning' | 'danger';
     message: string;
@@ -849,18 +877,26 @@ export function SettingsScreen({
     }
   };
 
-  const handleCheckUpdates = async () => {
+  const handleCheckUpdates = async (channelOverride?: UpdateChannel) => {
+    const targetChannel = channelOverride ?? effectiveUpdateChannel;
+    const requestId = ++updateCheckRequestIdRef.current;
     setCheckingUpdates(true);
     setNotice(null);
     try {
-      const result = await checkForAppUpdates();
+      const result = await checkForAppUpdates(targetChannel);
+      if (requestId !== updateCheckRequestIdRef.current) {
+        return;
+      }
       setUpdateCheck(result);
       if (isGitHubReleaseNewer(result.githubRelease, result.currentVersion)) {
+        const versionTag = result.githubRelease?.prerelease
+          ? `Beta v${result.githubRelease.version}`
+          : `v${result.githubRelease?.version}`;
         setNotice({
           tone: 'info',
           message: result.githubRelease?.apkAsset
-            ? `发现 v${result.githubRelease.version}，可以下载 APK 更新。`
-            : `发现 v${result.githubRelease?.version}，但这个 Release 尚未提供 APK。`,
+            ? `发现 ${versionTag}，可以下载 APK 更新。`
+            : `发现 ${versionTag}，但这个 Release 尚未提供 APK。`,
         });
       } else if (result.otaAvailable) {
         setNotice({ tone: 'info', message: '发现可应用的代码更新。' });
@@ -871,17 +907,53 @@ export function SettingsScreen({
           tone: 'warning',
           message: '未配置 GitHub 仓库，GitHub 更新检查未启用。',
         });
+      } else if (
+        result.githubRelease &&
+        isAheadOfRelease(result.githubRelease, result.currentVersion)
+      ) {
+        setNotice({
+          tone: 'success',
+          message: `当前版本高于${updateChannelLabel(result.channel)}最新 v${result.githubRelease.version}，无需降级。`,
+        });
       } else {
         setNotice({ tone: 'success', message: '当前已经是最新版本。' });
       }
     } catch (error) {
+      if (requestId !== updateCheckRequestIdRef.current) {
+        return;
+      }
       setNotice({
         tone: 'danger',
         message: error instanceof Error ? error.message : '更新检查失败。',
       });
     } finally {
-      setCheckingUpdates(false);
+      if (requestId === updateCheckRequestIdRef.current) {
+        setCheckingUpdates(false);
+      }
     }
+  };
+
+  const handleChangeUpdateChannel = async (nextChannel: UpdateChannel) => {
+    if (
+      nextChannel === effectiveUpdateChannel &&
+      settings.updateChannel === nextChannel
+    ) {
+      return;
+    }
+    updateCheckRequestIdRef.current += 1;
+    setUpdateCheck(null);
+    setNotice(null);
+    try {
+      await updateSettings({ updateChannel: nextChannel });
+    } catch (error) {
+      setNotice({
+        tone: 'danger',
+        message:
+          error instanceof Error ? error.message : '设置尚未写入本地存储。',
+      });
+      return;
+    }
+    await handleCheckUpdates(nextChannel);
   };
 
   const handleDownloadUpdate = async () => {
@@ -964,17 +1036,23 @@ export function SettingsScreen({
     updateCheck?.githubRelease ?? null,
     updateCheck?.currentVersion,
   );
+  const isAheadOfChannelRelease = isAheadOfRelease(
+    updateCheck?.githubRelease ?? null,
+    updateCheck?.currentVersion ?? CURRENT_APP_VERSION,
+  );
   const updateStatusMessage = !updateCheck
-    ? '启动后会检查 GitHub Release 和 Expo Updates。'
+    ? `当前使用${updateChannelLabel(effectiveUpdateChannel)}通道，启动后会检查 GitHub Release 和 Expo Updates。`
     : updateCheck.githubError
       ? updateCheck.githubError
       : !updateCheck.repository && !updateCheck.otaAvailable
         ? '未配置 GitHub 仓库，GitHub 更新检查未启用。'
-      : hasBinaryUpdate
-        ? `发现 GitHub Release v${updateCheck.githubRelease?.version}。`
-        : updateCheck.otaAvailable
-          ? '发现可应用的代码更新。'
-          : '当前已经是最新版本。';
+        : hasBinaryUpdate
+          ? `发现 ${updateCheck.githubRelease?.prerelease ? 'Beta ' : 'GitHub Release '}v${updateCheck.githubRelease?.version}。`
+          : updateCheck.otaAvailable
+            ? '发现可应用的代码更新。'
+            : isAheadOfChannelRelease && updateCheck.githubRelease
+              ? `当前版本高于${updateChannelLabel(updateCheck.channel)}最新 v${updateCheck.githubRelease.version}，无需降级。`
+              : '当前已经是最新版本。';
   const updateStatusTone: 'info' | 'success' | 'warning' = !updateCheck
     ? 'info'
     : updateCheck.githubError
@@ -1066,7 +1144,7 @@ export function SettingsScreen({
               theme={theme}
               icon="phone-portrait-outline"
               title="系统与更新"
-              detail={`当前版本 v${CURRENT_APP_VERSION}`}
+              detail={`当前版本 v${CURRENT_APP_VERSION} · ${updateChannelLabel(effectiveUpdateChannel)}`}
               onPress={() => onOpenSection?.('system')}
               testID="settings-section-system"
             />
@@ -1386,6 +1464,22 @@ export function SettingsScreen({
           subtitle={`当前版本 v${CURRENT_APP_VERSION}`}
           theme={theme}
         />
+        <View style={styles.settingGroup}>
+          <Text style={[styles.settingLabel, { color: theme.colors.text }]}>更新通道</Text>
+          <ChoiceChips
+            theme={theme}
+            value={effectiveUpdateChannel}
+            options={updateChannelOptions}
+            onChange={(value) => void handleChangeUpdateChannel(value)}
+            scrollable={false}
+            testID="settings-update-channel"
+          />
+          <Text style={[styles.settingHint, { color: theme.colors.textMuted }]}>
+            {effectiveUpdateChannel === 'beta'
+              ? '接收正式版与 Beta 测试版更新，抢先体验新功能。'
+              : '仅接收稳定的正式版更新，适合日常使用。'}
+          </Text>
+        </View>
         <InlineNotice
           theme={theme}
           tone={notice?.tone ?? updateStatusTone}
