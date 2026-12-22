@@ -19,19 +19,19 @@ function makeRelease({
     name,
     draft,
     prerelease,
-    html_url: `https://github.com/stevennight/NyaAccounting/releases/tag/${tag}`,
+    html_url: `https://github.com/NyaToriStudio/NyaAccounting/releases/tag/${tag}`,
     published_at: publishedAt,
     body: `Release notes for ${tag}`,
     assets: withApk
       ? [
           {
             name: `NyaAccounting-${version}-android.apk`,
-            browser_download_url: `https://github.com/stevennight/NyaAccounting/releases/download/${tag}/NyaAccounting-${version}-android.apk`,
+            browser_download_url: `https://github.com/NyaToriStudio/NyaAccounting/releases/download/${tag}/NyaAccounting-${version}-android.apk`,
             size: 123456,
           },
           {
             name: `NyaAccounting-${version}-android.apk.sha256`,
-            browser_download_url: `https://github.com/stevennight/NyaAccounting/releases/download/${tag}/NyaAccounting-${version}-android.apk.sha256`,
+            browser_download_url: `https://github.com/NyaToriStudio/NyaAccounting/releases/download/${tag}/NyaAccounting-${version}-android.apk.sha256`,
             size: 96,
           },
         ]
@@ -103,7 +103,7 @@ test('parses a GitHub release and selects its APK asset', () => {
     name: 'NyaAccounting 1.2.0',
     draft: false,
     prerelease: false,
-    html_url: 'https://github.com/stevennight/NyaAccounting/releases/tag/v1.2.0',
+    html_url: 'https://github.com/NyaToriStudio/NyaAccounting/releases/tag/v1.2.0',
     published_at: '2026-08-04T00:00:00Z',
     body: '修复更新流程。',
     assets: [
@@ -146,7 +146,7 @@ test('parses beta releases on beta channel and rejects drafts or prereleases on 
   assert.equal(parsedBeta.prerelease, true);
   assert.equal(parsedBeta.apkAsset.name, 'NyaAccounting-2.0.0-beta.4-android.apk');
 
-  assert.equal(manifest.isValidGitHubRepository('stevennight/NyaAccounting'), true);
+  assert.equal(manifest.isValidGitHubRepository('NyaToriStudio/NyaAccounting'), true);
   assert.equal(manifest.isValidGitHubRepository('not-a-repository'), false);
 });
 
