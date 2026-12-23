@@ -3,7 +3,6 @@ package app.nya.accounting
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 
 class NotificationCaptureActionReceiver : BroadcastReceiver() {
@@ -33,12 +32,7 @@ class NotificationCaptureActionReceiver : BroadcastReceiver() {
         NotificationCaptureModule.emitEditRequested(txId)
         runCatching {
           context.startActivity(
-            Intent(
-              Intent.ACTION_VIEW,
-              Uri.parse("nyaaccounting://transaction/${Uri.encode(txId)}"),
-              context,
-              MainActivity::class.java,
-            ).addFlags(
+            Intent(context, MainActivity::class.java).addFlags(
               Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP,

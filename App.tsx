@@ -115,15 +115,46 @@ function AppContent() {
 
   const drainingAutoCaptureRef = useRef(false);
   const recentSuppressionsRef = useRef<PaymentSuppression[]>([]);
+  const lastExternalEditRef = useRef<{
+    transactionId: string;
+    handledAt: number;
+  } | null>(null);
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
 
   const openTransactionById = useCallback((transactionId: string) => {
-    setRoutes((current) => [
-      ...current,
-      { type: 'transaction', transactionId },
-    ]);
+    setRoutes((current) => {
+      const top = current[current.length - 1];
+      if (top?.type === 'transaction' && top.transactionId === transactionId) {
+        return current;
+      }
+      const withoutDuplicate = current.filter(
+        (route) =>
+          !(route.type === 'transaction' && route.transactionId === transactionId),
+      );
+      return [...withoutDuplicate, { type: 'transaction', transactionId }];
+    });
   }, []);
+
+  const openTransactionFromExternal = useCallback(
+    (transactionId: string, clearNativePending = false) => {
+      if (clearNativePending) {
+        void consumePendingEditTransactionId().catch(() => null);
+      }
+      const now = Date.now();
+      const last = lastExternalEditRef.current;
+      if (
+        last &&
+        last.transactionId === transactionId &&
+        now - last.handledAt < 2_000
+      ) {
+        return;
+      }
+      lastExternalEditRef.current = { transactionId, handledAt: now };
+      openTransactionById(transactionId);
+    },
+    [openTransactionById],
+  );
 
   const drainAutoCaptureQueue = useCallback(async () => {
     if (drainingAutoCaptureRef.current) {
@@ -298,7 +329,7 @@ function AppContent() {
       if (!link) return;
       if (link.type === 'transaction') {
         void drainAutoCaptureQueue().then(() =>
-          openTransactionById(link.transactionId),
+          openTransactionFromExternal(link.transactionId, true),
         );
       } else if (link.type === 'capture-text') {
         void ingestShortcutEvent(link.event);
@@ -307,7 +338,12 @@ function AppContent() {
     void Linking.getInitialURL().then(handleUrl).catch(() => undefined);
     const sub = Linking.addEventListener('url', ({ url }) => handleUrl(url));
     return () => sub.remove();
-  }, [hydrated, drainAutoCaptureQueue, ingestShortcutEvent, openTransactionById]);
+  }, [
+    hydrated,
+    drainAutoCaptureQueue,
+    ingestShortcutEvent,
+    openTransactionFromExternal,
+  ]);
 
   useEffect(() => {
     if (!hydrated) {
@@ -317,7 +353,7 @@ function AppContent() {
       consumePendingEditTransactionId()
         .then((txId) => {
           if (txId) {
-            openTransactionById(txId);
+            openTransactionFromExternal(txId);
           }
         })
         .catch(() => undefined);
@@ -327,7 +363,9 @@ function AppContent() {
       void drainAutoCaptureQueue();
     });
     const unsubscribeEdit = subscribeAutoCaptureEditRequest((txId) => {
-      void drainAutoCaptureQueue().then(() => openTransactionById(txId));
+      void drainAutoCaptureQueue().then(() =>
+        openTransactionFromExternal(txId, true),
+      );
     });
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
@@ -339,7 +377,7 @@ function AppContent() {
       unsubscribeEdit();
       appStateSub.remove();
     };
-  }, [hydrated, drainAutoCaptureQueue, openTransactionById]);
+  }, [hydrated, drainAutoCaptureQueue, openTransactionFromExternal]);
 
   useEffect(() => {
     if (!hydrated) {
@@ -475,10 +513,7 @@ function AppContent() {
   };
 
   const openTransaction = (transaction: Transaction) => {
-    setRoutes((current) => [
-      ...current,
-      { type: 'transaction', transactionId: transaction.id },
-    ]);
+    openTransactionById(transaction.id);
   };
 
   const openSettingsSection = (section: SettingsDetailSection) => {
@@ -636,6 +671,7 @@ function AppContent() {
   } else if (currentRoute.type === 'transaction' && editingTransaction) {
     content = (
       <TransactionEditScreen
+        key={editingTransaction.id}
         theme={theme}
         transaction={editingTransaction}
         transactions={dataset.transactions}
