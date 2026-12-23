@@ -14,20 +14,34 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
 
 class ScreenCaptureAccessibilityService : AccessibilityService() {
   @Volatile
   private var capturing = false
+  @Volatile
+  private var autoOcrInFlight = false
+  @Volatile
+  private var lastAutoOcrAtMs = 0L
   // Set per capture; only one capture runs at a time (see [capturing]).
   @Volatile
   private var openAppAfterCapture = false
   private val mainHandler = Handler(Looper.getMainLooper())
   private var pendingA11yScan: Runnable? = null
   private var pendingA11yPkg: String? = null
+  private var pendingA11yClassName: String? = null
+  @Volatile
+  private var textRecognizer: TextRecognizer? = null
   // ScreenshotResult contains a hardware buffer and converting/compressing it
   // can take hundreds of milliseconds on a large display. Keep that work off
   // the accessibility service's main thread so Android does not treat a slow
@@ -46,9 +60,13 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     pendingA11yScan?.let(mainHandler::removeCallbacks)
     pendingA11yScan = null
     pendingA11yPkg = null
+    pendingA11yClassName = null
     mainHandler.removeCallbacksAndMessages(null)
     captureExecutor.shutdownNow()
+    runCatching { textRecognizer?.close() }
+    textRecognizer = null
     capturing = false
+    autoOcrInFlight = false
     if (instance === this) {
       instance = null
     }
@@ -59,7 +77,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     pendingA11yScan?.let(mainHandler::removeCallbacks)
     pendingA11yScan = null
     pendingA11yPkg = null
+    pendingA11yClassName = null
     capturing = false
+    autoOcrInFlight = false
     if (instance === this) {
       instance = null
     }
@@ -74,29 +94,37 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     if (!NotificationCaptureStore.isAccessibilityAssistEnabled(this)) return
     if (!NotificationCaptureStore.isPackageAllowed(this, pkg)) return
 
-    val immediate = inspectActiveWindow(pkg, allowEmitDetailOrSuccess = false)
+    val className = event.className?.toString().orEmpty()
+    val immediate = inspectActiveWindow(pkg, className, allowEmitDetailOrSuccess = false)
     if (immediate == WindowScanKind.CHECKOUT) {
       return
     }
-    if (immediate == WindowScanKind.DETAIL || immediate == WindowScanKind.PAYMENT_SUCCESS) {
+    if (
+      immediate == WindowScanKind.DETAIL ||
+      immediate == WindowScanKind.PAYMENT_SUCCESS ||
+      immediate == WindowScanKind.OCR_CANDIDATE
+    ) {
       // Wait briefly for progressive layout/animations to settle so we capture complete
       // KV fields once instead of emitting 2-3 partial intermediate snapshots.
       pendingA11yScan?.let(mainHandler::removeCallbacks)
       pendingA11yPkg = pkg
+      pendingA11yClassName = className
       val runnable = Runnable {
         if (instance !== this) return@Runnable
         val targetPkg = pendingA11yPkg ?: return@Runnable
-        inspectActiveWindow(targetPkg, allowEmitDetailOrSuccess = true)
+        val targetClass = pendingA11yClassName.orEmpty()
+        inspectActiveWindow(targetPkg, targetClass, allowEmitDetailOrSuccess = true)
       }
       pendingA11yScan = runnable
       mainHandler.postDelayed(runnable, A11Y_SETTLE_DELAY_MILLIS)
     }
   }
 
-  private enum class WindowScanKind { NONE, CHECKOUT, DETAIL, PAYMENT_SUCCESS }
+  private enum class WindowScanKind { NONE, CHECKOUT, DETAIL, PAYMENT_SUCCESS, OCR_CANDIDATE }
 
   private fun inspectActiveWindow(
     pkg: String,
+    className: String,
     allowEmitDetailOrSuccess: Boolean,
   ): WindowScanKind {
     val root = rootInActiveWindow ?: return WindowScanKind.NONE
@@ -115,23 +143,44 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
       @Suppress("DEPRECATION")
       root.recycle()
     }
-    if (snippets.isEmpty()) return WindowScanKind.NONE
 
     val head = snippets.take(15).joinToString("\n")
     // Reject main app home/tab screens where a lower message card can mention "支付成功".
     if (HOME_SCREEN_EXCLUSION_PATTERN.containsMatchIn(head)) return WindowScanKind.NONE
 
     val joined = snippets.joinToString("\n")
-    val amountMinor = extractAmountMinorFromSnippets(snippets) ?: return WindowScanKind.NONE
     val isWalletApp = pkg == WECHAT_PACKAGE || pkg == ALIPAY_PACKAGE
+    val amountMinor = extractAmountMinorFromSnippets(snippets)
+
+    val looksLikePaymentClass = PAYMENT_CLASS_HINT_PATTERN.containsMatchIn(className)
+    val looksLikeSuccessText = isWalletApp && PAYMENT_SUCCESS_PATTERN.containsMatchIn(snippets.take(20).joinToString("\n"))
+    val looksLikeDetailText = if (isWalletApp) {
+      BILL_DETAIL_PATTERN.containsMatchIn(head) || BILL_DETAIL_PATTERN.containsMatchIn(snippets.takeLast(8).joinToString("\n"))
+    } else {
+      BANK_BILL_DETAIL_PATTERN.containsMatchIn(joined)
+    }
+
+    if (amountMinor == null) {
+      // Accessibility nodes hid the amount (e.g. WeChat Canvas/WebView payment page).
+      // Trigger on-device OCR fallback when the screen looks like a payment/bill page.
+      val shouldOcr = looksLikeSuccessText ||
+        looksLikeDetailText ||
+        (snippets.size <= 6 && looksLikePaymentClass)
+      if (shouldOcr) {
+        if (allowEmitDetailOrSuccess) {
+          val kindHint = if (looksLikeDetailText) WindowScanKind.DETAIL else WindowScanKind.PAYMENT_SUCCESS
+          triggerSilentOcrFallback(pkg, kindHint, structuredPairs)
+        }
+        return WindowScanKind.OCR_CANDIDATE
+      }
+      return WindowScanKind.NONE
+    }
 
     // 1. Bill detail page (enrichment-only for wallets; also recovers truncated bank pushes).
     val isBillDetail = if (isWalletApp) {
-      (BILL_DETAIL_PATTERN.containsMatchIn(head) || BILL_DETAIL_PATTERN.containsMatchIn(snippets.takeLast(8).joinToString("\n"))) &&
-        BILL_DETAIL_FIELD_PATTERN.containsMatchIn(joined)
+      looksLikeDetailText && BILL_DETAIL_FIELD_PATTERN.containsMatchIn(joined)
     } else {
-      BANK_BILL_DETAIL_PATTERN.containsMatchIn(joined) &&
-        BANK_BILL_DETAIL_FIELD_PATTERN.containsMatchIn(joined)
+      looksLikeDetailText && BANK_BILL_DETAIL_FIELD_PATTERN.containsMatchIn(joined)
     }
     if (isBillDetail) {
       if (allowEmitDetailOrSuccess) {
@@ -145,18 +194,24 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
           val title = billDetailTitleForPackage(pkg)
           enqueueAccessibilityEvent(pkg, title, body, signature)
         }
+        if (needsOcrMerchantEnrichment(snippets, structuredPairs)) {
+          triggerSilentOcrFallback(pkg, WindowScanKind.DETAIL, structuredPairs)
+        }
       }
       return WindowScanKind.DETAIL
     }
 
     // 2. Payment success page (wallets only; check top 20 tokens so banners don't push it out).
-    if (isWalletApp && PAYMENT_SUCCESS_PATTERN.containsMatchIn(snippets.take(20).joinToString("\n"))) {
+    if (looksLikeSuccessText) {
       if (allowEmitDetailOrSuccess) {
         val body = formatStructuredBody(snippets, structuredPairs, maxSummaryTokens = 12, maxLen = 800)
         val signature = "$pkg|success|$amountMinor"
         if (!NotificationCaptureStore.shouldDebounceAccessibility(this, signature, body.length)) {
           val title = if (pkg == WECHAT_PACKAGE) "微信支付成功页" else "支付宝支付成功页"
           enqueueAccessibilityEvent(pkg, title, body, signature)
+        }
+        if (needsOcrMerchantEnrichment(snippets, structuredPairs)) {
+          triggerSilentOcrFallback(pkg, WindowScanKind.PAYMENT_SUCCESS, structuredPairs)
         }
       }
       return WindowScanKind.PAYMENT_SUCCESS
@@ -220,11 +275,194 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     return lines.joinToString("\n").take(maxLen)
   }
 
+  private fun needsOcrMerchantEnrichment(
+    snippets: List<String>,
+    structuredPairs: Map<String, String>,
+  ): Boolean {
+    if (structuredPairs.keys.any { CHECKOUT_MERCHANT_KEY_PATTERN.matches(it) }) {
+      return false
+    }
+    val hasConcreteToken = snippets.any { token ->
+      token.length in 2..40 &&
+        !isCheckoutNoise(token) &&
+        !A11Y_CHROME_TOKEN_PATTERN.matches(token) &&
+        !PAYMENT_SUCCESS_PATTERN.containsMatchIn(token) &&
+        !BILL_DETAIL_PATTERN.containsMatchIn(token) &&
+        !FUNDING_HINT_PATTERN.containsMatchIn(token) &&
+        !SIGNED_DECIMAL_AMOUNT_PATTERN.matches(token)
+    }
+    return !hasConcreteToken
+  }
+
+  private fun getOrCreateTextRecognizer(): TextRecognizer {
+    textRecognizer?.let { return it }
+    val created = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    textRecognizer = created
+    return created
+  }
+
+  /**
+   * Silent on-device Chinese OCR fallback when accessibility nodes hide amount or merchant
+   * (e.g. WeChat Canvas/WebView payment success or bank bill detail screens).
+   * Bitmap is processed in memory and recycled immediately; never saved to disk.
+   */
+  private fun triggerSilentOcrFallback(
+    pkg: String,
+    kindHint: WindowScanKind,
+    existingPairs: Map<String, String>,
+  ) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    if (capturing || autoOcrInFlight) return
+    val now = System.currentTimeMillis()
+    if (now - lastAutoOcrAtMs < AUTO_OCR_COOLDOWN_MILLIS) return
+
+    autoOcrInFlight = true
+    lastAutoOcrAtMs = now
+    val seedPairs = LinkedHashMap(existingPairs)
+
+    runCatching {
+      takeScreenshot(
+        Display.DEFAULT_DISPLAY,
+        captureExecutor,
+        object : TakeScreenshotCallback {
+          override fun onSuccess(screenshot: ScreenshotResult) {
+            val hardwareBuffer: HardwareBuffer = screenshot.hardwareBuffer
+            val hardwareBitmap = try {
+              Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
+            } finally {
+              hardwareBuffer.close()
+            }
+            val bitmap = hardwareBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+            hardwareBitmap?.recycle()
+            if (bitmap == null) {
+              autoOcrInFlight = false
+              return
+            }
+
+            val inputImage = InputImage.fromBitmap(bitmap, 0)
+            getOrCreateTextRecognizer()
+              .process(inputImage)
+              .addOnSuccessListener { visionText ->
+                processOcrResult(pkg, kindHint, visionText, seedPairs)
+              }
+              .addOnCompleteListener {
+                bitmap.recycle()
+                autoOcrInFlight = false
+              }
+          }
+
+          override fun onFailure(errorCode: Int) {
+            autoOcrInFlight = false
+          }
+        },
+      )
+    }.onFailure {
+      autoOcrInFlight = false
+    }
+  }
+
+  private fun processOcrResult(
+    pkg: String,
+    kindHint: WindowScanKind,
+    visionText: Text,
+    seedPairs: LinkedHashMap<String, String>,
+  ) {
+    val lines = visionText.textBlocks
+      .flatMap { it.lines }
+      .mapNotNull { line ->
+        val text = line.text.trim()
+        val box = line.boundingBox
+        if (text.isBlank() || box == null || isTechnicalArtifact(text)) null else Triple(text, box.top, box)
+      }
+      .sortedWith(compareBy<Triple<String, Int, android.graphics.Rect>> { it.second }.thenBy { it.third.left })
+
+    if (lines.isEmpty()) return
+
+    // Group OCR lines into visual rows to pair two-column label/value entries.
+    val rows = mutableListOf<MutableList<Pair<String, android.graphics.Rect>>>()
+    for ((text, _, box) in lines) {
+      val centerY = box.centerY()
+      val existingRow = rows.lastOrNull()?.takeIf { row ->
+        val refBox = row.first().second
+        val tolerance = max(refBox.height(), box.height()) * 0.65f
+        abs(centerY - refBox.centerY()) <= tolerance
+      }
+      if (existingRow != null) {
+        existingRow.add(text to box)
+      } else {
+        rows.add(mutableListOf(text to box))
+      }
+    }
+
+    val ocrSnippets = mutableListOf<String>()
+    val mergedPairs = LinkedHashMap(seedPairs)
+    for (row in rows) {
+      val sortedRow = row.sortedBy { it.second.left }
+      if (sortedRow.size == 2) {
+        val left = sortedRow[0].first
+        val right = sortedRow[1].first
+        if (KNOWN_KV_LABEL_PATTERN.matches(left) && !A11Y_CHROME_TOKEN_PATTERN.matches(right)) {
+          if (!mergedPairs.containsKey(left)) {
+            mergedPairs[left] = right
+          }
+        }
+      }
+      for ((token, _) in sortedRow) {
+        if (ocrSnippets.lastOrNull() != token) {
+          ocrSnippets.add(token)
+        }
+      }
+    }
+
+    val head = ocrSnippets.take(15).joinToString("\n")
+    if (HOME_SCREEN_EXCLUSION_PATTERN.containsMatchIn(head)) return
+
+    val amountMinor = extractAmountMinorFromSnippets(ocrSnippets) ?: return
+    val joined = ocrSnippets.joinToString("\n")
+    val isWalletApp = pkg == WECHAT_PACKAGE || pkg == ALIPAY_PACKAGE
+
+    val isDetail = kindHint == WindowScanKind.DETAIL ||
+      BILL_DETAIL_PATTERN.containsMatchIn(head) ||
+      (!isWalletApp && BANK_BILL_DETAIL_PATTERN.containsMatchIn(joined))
+    val isSuccess = isWalletApp && (
+      kindHint == WindowScanKind.PAYMENT_SUCCESS ||
+        PAYMENT_SUCCESS_PATTERN.containsMatchIn(ocrSnippets.take(20).joinToString("\n"))
+      )
+    if (!isDetail && !isSuccess) return
+
+    val body = formatStructuredBody(
+      ocrSnippets,
+      mergedPairs,
+      maxSummaryTokens = if (isDetail) 8 else 12,
+      maxLen = if (isDetail) 1100 else 800,
+    )
+    val occurredStamp = mergedPairs.entries
+      .firstOrNull { TIME_KEY_PATTERN.matches(it.key) }
+      ?.value
+      .orEmpty()
+    val signature = if (isDetail) {
+      "$pkg|detail|$amountMinor|$occurredStamp"
+    } else {
+      "$pkg|success|$amountMinor"
+    }
+    if (!NotificationCaptureStore.shouldDebounceAccessibility(this, signature, body.length)) {
+      val title = if (isDetail) {
+        billDetailTitleForPackage(pkg)
+      } else if (pkg == WECHAT_PACKAGE) {
+        "微信支付成功页"
+      } else {
+        "支付宝支付成功页"
+      }
+      enqueueAccessibilityEvent(pkg, title, body, signature, logStatus = "queued_ocr")
+    }
+  }
+
   private fun enqueueAccessibilityEvent(
     pkg: String,
     title: String,
     body: String,
     signature: String,
+    logStatus: String = "queued",
   ) {
     val now = System.currentTimeMillis()
     NotificationCaptureStore.enqueueEvent(
@@ -242,7 +480,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
       packageName = pkg,
       title = title,
       text = body,
-      status = "queued",
+      status = logStatus,
       postTimeMs = now,
     )
     NotificationCaptureModule.emitEventsAvailable()
@@ -574,8 +812,11 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private const val RETRY_DELAY_MILLIS = 400L
     private const val MAX_SCREENSHOT_RETRIES = 2
     private const val A11Y_SETTLE_DELAY_MILLIS = 450L
+    private const val AUTO_OCR_COOLDOWN_MILLIS = 5_000L
     private const val WECHAT_PACKAGE = "com.tencent.mm"
     private const val ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
+    private val PAYMENT_CLASS_HINT_PATTERN =
+      Regex("Wallet|Pay|Bill|Remittance|Order|Cashier|Trade|Receipt", RegexOption.IGNORE_CASE)
     private val SUPPORTED_A11Y_PACKAGES = setOf(
       WECHAT_PACKAGE,
       ALIPAY_PACKAGE,

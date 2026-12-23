@@ -1,5 +1,6 @@
 export * from './ai';
 export * from './aiCapabilities';
+export * from './billImportService';
 export * from './dataPortability';
 export * from './media';
 export * from './secureKey';

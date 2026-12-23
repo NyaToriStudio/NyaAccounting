@@ -4,6 +4,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -162,6 +168,38 @@ class NotificationCaptureModule(
   fun clearDebugLogs(promise: Promise) {
     NotificationCaptureStore.clearDebugLogs(reactContext)
     promise.resolve(true)
+  }
+
+  /**
+   * Reads a local file or content URI and decodes UTF-8 strictly first,
+   * falling back to GB18030 (used by official Alipay CSV bill exports).
+   */
+  @ReactMethod
+  fun readTextFileAutoEncoding(uriString: String, promise: Promise) {
+    try {
+      val uri = Uri.parse(uriString)
+      val bytes = when (uri.scheme) {
+        "file" -> File(uri.path ?: throw IllegalArgumentException("无效的文件路径。")).readBytes()
+        else -> reactContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+          ?: throw IllegalStateException("无法打开所选文件。")
+      }
+      if (bytes.size > 20 * 1024 * 1024) {
+        promise.reject("file_too_large", "账单文件过大，最大支持 20 MB。")
+        return
+      }
+      val decoded = try {
+        StandardCharsets.UTF_8.newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(bytes))
+          .toString()
+      } catch (_: CharacterCodingException) {
+        Charset.forName("GB18030").decode(ByteBuffer.wrap(bytes)).toString()
+      }
+      promise.resolve(decoded)
+    } catch (error: Exception) {
+      promise.reject("read_text_failed", error.message ?: "读取账单文件失败。", error)
+    }
   }
 
   @ReactMethod

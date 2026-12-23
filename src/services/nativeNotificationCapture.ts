@@ -40,6 +40,7 @@ type NativeNotificationCaptureModule = {
   cancelQueuedHint: () => Promise<boolean>;
   getDebugLogs: () => Promise<string>;
   clearDebugLogs: () => Promise<boolean>;
+  readTextFileAutoEncoding?: (uri: string) => Promise<string>;
   addListener: (eventName: string) => void;
   removeListeners: (count: number) => void;
 };
@@ -187,6 +188,19 @@ export async function clearNotificationDebugLogs(): Promise<void> {
     return;
   }
   await nativeModule.clearDebugLogs();
+}
+
+export async function readNativeTextFileAutoEncoding(
+  uri: string,
+): Promise<string | null> {
+  if (
+    !nativeNotificationCaptureAvailable ||
+    !nativeModule ||
+    typeof nativeModule.readTextFileAutoEncoding !== 'function'
+  ) {
+    return null;
+  }
+  return nativeModule.readTextFileAutoEncoding(uri);
 }
 
 export function subscribePendingAutoCapture(listener: () => void): () => void {

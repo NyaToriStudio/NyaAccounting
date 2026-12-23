@@ -888,4 +888,147 @@ describe('real-world Alipay / MYbank / fund DCA regressions', () => {
     assert.equal(enriched.categoryId, 'food');
     assert.equal(enriched.needsReview, undefined);
   });
+
+  test('filters expanded fund company, ETF, and WeChat Licaitong notices as investment', () => {
+    const etf = domain.parsePaymentEvent({
+      id: 'inv1',
+      source: 'notification',
+      packageName: 'com.eg.android.AlipayGphone',
+      title: '交易提醒',
+      text: '你有一笔100.00元的支出，商户：易方达沪深300ETF联接C',
+      postTimeMs: BASE_TIME,
+    });
+    const licaitong = domain.parsePaymentEvent({
+      id: 'inv2',
+      source: 'notification',
+      packageName: 'com.tencent.mm',
+      title: '微信支付',
+      text: '微信支付凭证：已支付 ¥500.00，收款方：腾讯理财通',
+      postTimeMs: BASE_TIME + 2_000,
+    });
+    assert.equal(etf?.kind, 'investment');
+    assert.equal(licaitong?.kind, 'investment');
+
+    const res = pipeline.applyAutoCaptureBatch(makeDataset(), [etf, licaitong], []);
+    assert.equal(res.nextDataset.transactions.length, 0);
+  });
+});
+
+describe('official bill CSV import and reconciliation', () => {
+  test('reconciles Alipay CSV: enriches placeholder, backfills missed, removes fund mis-captures, and is idempotent', () => {
+    const existingPlaceholder = {
+      schemaVersion: 1,
+      id: 'tx_auto_lunch',
+      kind: 'expense',
+      status: 'confirmed',
+      amountMinor: 3250,
+      currency: 'CNY',
+      date: '2026-12-20',
+      time: '12:05:10',
+      merchant: '支付宝消费',
+      categoryId: 'other',
+      paymentChannel: 'alipay',
+      tags: [],
+      source: 'notification',
+      autoCaptured: true,
+      needsReview: true,
+      createdAt: '2026-12-20T04:05:10.000Z',
+      updatedAt: '2026-12-20T04:05:10.000Z',
+      confirmedAt: '2026-12-20T04:05:10.000Z',
+    };
+    const misclassifiedFund = {
+      schemaVersion: 1,
+      id: 'tx_auto_fund',
+      kind: 'expense',
+      status: 'confirmed',
+      amountMinor: 10000,
+      currency: 'CNY',
+      date: '2026-12-20',
+      time: '14:30:05',
+      merchant: '支付宝消费',
+      categoryId: 'other',
+      paymentChannel: 'alipay',
+      tags: [],
+      source: 'notification',
+      autoCaptured: true,
+      needsReview: true,
+      createdAt: '2026-12-20T06:30:05.000Z',
+      updatedAt: '2026-12-20T06:30:05.000Z',
+      confirmedAt: '2026-12-20T06:30:05.000Z',
+    };
+
+    const alipayCsv = [
+      '支付宝交易记录明细查询',
+      '------------------------------------------------------------------------------------',
+      '交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注',
+      '2026-12-20 12:05:00,餐饮美食,瑞幸咖啡,/,生椰拿铁,支出,32.50,招商银行信用卡(1234),交易成功,20261220001\t,M001\t,',
+      '2026-12-20 14:30:00,投资理财,蚂蚁基金销售有限公司,/,华安纳斯达克100ETF联接A,不计收支,100.00,网商银行储蓄卡(4695),交易成功,20261220002\t,M002\t,',
+      '2026-12-20 18:10:00,交通出行,广州地铁,/,地铁乘车费,支出,4.00,花呗,交易成功,20261220003\t,M003\t,',
+      '2026-12-20 19:00:00,餐饮美食,某外卖店,/,取消订单,支出,25.00,花呗,交易关闭,20261220004\t,M004\t,',
+    ].join('\n');
+
+    const parsed = domain.parseOfficialBillCsv(alipayCsv);
+    assert.equal(parsed.platform, 'alipay');
+    assert.equal(parsed.rows.length, 4);
+
+    const ds = makeDataset({ transactions: [existingPlaceholder, misclassifiedFund] });
+    const res1 = domain.reconcileOfficialBill(ds, parsed, {
+      nowIso: '2026-12-21T00:00:00.000Z',
+    });
+
+    assert.equal(res1.changed, true);
+    assert.equal(res1.enriched.length, 1);
+    assert.equal(res1.added.length, 1);
+    assert.equal(res1.removedNonSpending.length, 1);
+    assert.equal(res1.removedNonSpending[0].id, 'tx_auto_fund');
+    assert.equal(res1.nextDataset.transactions.length, 2);
+
+    const lunch = res1.nextDataset.transactions.find((t) => t.id === 'tx_auto_lunch');
+    assert.equal(lunch?.merchant, '瑞幸咖啡');
+    assert.equal(lunch?.description, '生椰拿铁');
+    assert.equal(lunch?.categoryId, 'food');
+    assert.equal(lunch?.fundingInstrument?.last4, '1234');
+    assert.equal(lunch?.needsReview, undefined);
+
+    const metro = res1.nextDataset.transactions.find((t) => t.merchant === '广州地铁');
+    assert.equal(metro?.amountMinor, 400);
+    assert.equal(metro?.categoryId, 'transport');
+    assert.equal(metro?.source, 'import');
+
+    // Re-importing the exact same CSV is 100% idempotent
+    const res2 = domain.reconcileOfficialBill(res1.nextDataset, parsed, {
+      nowIso: '2026-12-21T00:01:00.000Z',
+    });
+    assert.equal(res2.changed, false);
+    assert.equal(res2.added.length, 0);
+    assert.equal(res2.enriched.length, 0);
+    assert.equal(res2.removedNonSpending.length, 0);
+    assert.equal(res2.skippedAlreadyImported, 2);
+  });
+
+  test('parses and imports WeChat Pay CSV with ¥ amounts, refunds, and neutral transfers', () => {
+    const wechatCsv = [
+      '微信支付账单明细',
+      '----------------------微信支付账单明细列表--------------------',
+      '交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注',
+      '2026-12-21 09:15:00,商户消费,麦当劳,早餐套餐,支出,¥18.50,招商银行信用卡(8888),支付成功,4200001,S001,/',
+      '2026-12-21 10:00:00,商户消费退款,麦当劳,早餐退款,收入,¥5.00,招商银行信用卡(8888),已全额退款,4200002,S002,/',
+      '2026-12-21 11:00:00,零钱通转入,零钱通,/,/,¥200.00,零钱,支付成功,4200003,S003,/',
+    ].join('\n');
+
+    const parsed = domain.parseOfficialBillCsv(wechatCsv);
+    assert.equal(parsed.platform, 'wechat_pay');
+    assert.equal(parsed.rows.length, 3);
+
+    const res = domain.reconcileOfficialBill(makeDataset(), parsed, {
+      nowIso: '2026-12-21T12:00:00.000Z',
+    });
+    assert.equal(res.added.length, 2);
+    assert.equal(res.ignoredNonSpendingRows, 1);
+    const expense = res.added.find((t) => t.kind === 'expense');
+    const refund = res.added.find((t) => t.kind === 'refund');
+    assert.equal(expense?.amountMinor, 1850);
+    assert.equal(expense?.fundingInstrument?.last4, '8888');
+    assert.equal(refund?.amountMinor, 500);
+  });
 });

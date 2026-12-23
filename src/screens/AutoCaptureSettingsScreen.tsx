@@ -17,6 +17,7 @@ import { InlineNotice } from '../components/InlineNotice';
 import { PageHeader } from '../components/PageHeader';
 import { Screen } from '../components/Screen';
 import { SectionHeader } from '../components/SectionHeader';
+import { reconcileOfficialBill } from '../domain/billImport';
 import { formatMoneyMinor, majorToMinor, minorToMajor } from '../domain/money';
 import { parsePaymentEvent } from '../domain/notificationParser';
 import { getAutoCaptureSettings } from '../domain/settings';
@@ -31,6 +32,7 @@ import {
   openAppDetailsSettings,
   openCurrentScreenCaptureSettings,
   openNotificationListenerSettings,
+  pickOfficialBillCsv,
   type NotificationDebugLogEntry,
   type NotificationListenerState,
   type ScreenCaptureServiceState,
@@ -88,7 +90,7 @@ export function AutoCaptureSettingsScreen({
   theme,
   onBack,
 }: AutoCaptureSettingsScreenProps) {
-  const { dataset, updateSettings } = useAppStore();
+  const { dataset, updateSettings, mutateDataset } = useAppStore();
   const auto = useMemo(
     () => getAutoCaptureSettings(dataset.settings),
     [dataset.settings],
@@ -106,6 +108,7 @@ export function AutoCaptureSettingsScreen({
       ? String(minorToMajor(auto.largeExpenseReviewThresholdMinor, currency))
       : '',
   );
+  const [importingBill, setImportingBill] = useState(false);
   const [notice, setNotice] = useState<{
     tone: 'info' | 'success' | 'warning' | 'danger';
     message: string;
@@ -191,6 +194,49 @@ export function AutoCaptureSettingsScreen({
     await clearNotificationDebugLogs();
     setLogs([]);
     setNotice({ tone: 'success', message: '本机调试日志已清空。' });
+  };
+
+  const handleImportOfficialBill = async () => {
+    if (importingBill) return;
+    setImportingBill(true);
+    setNotice(null);
+    try {
+      const picked = await pickOfficialBillCsv();
+      if (!picked) {
+        return;
+      }
+      let summary = '';
+      await mutateDataset((current) => {
+        const result = reconcileOfficialBill(current, picked.parsed);
+        const platformLabel =
+          result.platform === 'alipay' ? '支付宝' : '微信支付';
+        const parts: string[] = [];
+        if (result.added.length > 0) {
+          parts.push(`补漏新增 ${result.added.length} 笔`);
+        }
+        if (result.enriched.length > 0) {
+          parts.push(`补全商户/信息 ${result.enriched.length} 笔`);
+        }
+        if (result.removedNonSpending.length > 0) {
+          parts.push(`清理基金/非支出误记 ${result.removedNonSpending.length} 笔`);
+        }
+        if (parts.length === 0) {
+          summary = `${platformLabel}账单（${picked.fileName}）已完成对账：账本已是最新，跳过重复 ${result.skippedAlreadyImported} 笔、忽略非支出 ${result.ignoredNonSpendingRows} 笔。`;
+        } else {
+          summary = `${platformLabel}账单（${picked.fileName}）对账完成：${parts.join('，')}（跳过重复 ${result.skippedAlreadyImported} 笔）。`;
+        }
+        return result.nextDataset;
+      });
+      setNotice({ tone: 'success', message: summary });
+    } catch (error) {
+      setNotice({
+        tone: 'danger',
+        message:
+          error instanceof Error ? error.message : '导入官方账单失败，请重试。',
+      });
+    } finally {
+      setImportingBill(false);
+    }
   };
 
   const listenerStatusMessage =
@@ -308,8 +354,8 @@ export function AutoCaptureSettingsScreen({
           />
           <ToggleRow
             theme={theme}
-            title="支付成功页文本互补"
-            detail={`复用无障碍服务仅读取微信/支付宝“支付成功”页文字（不截屏），补齐零钱/花呗前台付款不弹通知的盲区。当前：${
+            title="支付页文本互补 + 离线 OCR 兜底"
+            detail={`复用无障碍服务优先读取微信/支付宝/银行支付页文字节点；若页面屏蔽节点或缺少商户/金额，自动调用本地离线中文 OCR 兜底识别（不落盘截图）。当前：${
               accessibilityState === 'running' ? '运行中' : '未运行'
             }`}
             value={auto.accessibilityAssistEnabled}
@@ -379,6 +425,35 @@ export function AutoCaptureSettingsScreen({
           variant="secondary"
           compact
         />
+      </View>
+
+      <View style={styles.section}>
+        <SectionHeader title="官方账单导入对账" theme={theme} />
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: theme.colors.surface,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text style={[styles.cardTitle, { color: theme.colors.text }]}>
+            微信 / 支付宝官方 CSV 账单对账
+          </Text>
+          <Text style={[styles.cardBody, { color: theme.colors.textMuted }]}>
+            定期导入微信或支付宝导出的官方 CSV 账单，自动补齐漏记消费、升级缺商户的占位账目、并自动清理误记的基金/理财/转账记录。重复导入同一份账单会自动幂等跳过。
+          </Text>
+          <AppButton
+            theme={theme}
+            label={importingBill ? '正在解析对账…' : '选择官方账单 CSV'}
+            icon="document-text-outline"
+            onPress={() => void handleImportOfficialBill()}
+            loading={importingBill}
+            variant="secondary"
+            compact
+          />
+        </View>
       </View>
 
       <View style={styles.section}>
@@ -492,7 +567,8 @@ export function AutoCaptureSettingsScreen({
                       ]}
                       numberOfLines={1}
                     >
-                      {entry.packageName} · {entry.source} ·{' '}
+                      {entry.packageName} · {entry.source}
+                      {entry.status === 'queued_ocr' ? ' (OCR)' : ''} ·{' '}
                       {new Date(entry.postTimeMs).toLocaleTimeString('zh-CN')}
                     </Text>
                     <Text

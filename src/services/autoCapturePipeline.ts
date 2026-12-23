@@ -35,11 +35,12 @@ export interface PaymentSuppression {
   consumedFrontend?: boolean;
 }
 
-const SUPPRESSION_TTL_SEC = 10 * 60;
-const SUPPRESSION_MATCH_WINDOW_SEC = 5 * 60;
-const RETRO_ROLLBACK_WINDOW_SEC = 3 * 60;
-const RETRO_EXPLICIT_TIME_ROLLBACK_WINDOW_SEC = 10 * 60;
-const NON_EXPENSE_MERCHANT_HINT_PATTERN = /余额宝|余利宝|零钱通|基金|理财|定投|转账|还款/;
+const SUPPRESSION_TTL_SEC = 15 * 60;
+const SUPPRESSION_MATCH_WINDOW_SEC = 10 * 60;
+const RETRO_ROLLBACK_WINDOW_SEC = 10 * 60;
+const RETRO_EXPLICIT_TIME_ROLLBACK_WINDOW_SEC = 15 * 60;
+const NON_EXPENSE_MERCHANT_HINT_PATTERN =
+  /余额宝|余利宝|零钱通|基金|理财|定投|转账|还款|ETF|QDII|LOF|FOF|蚂蚁财富|理财通/i;
 
 export interface AutoCaptureBatchOptions {
   nowIso?: string;
@@ -154,11 +155,14 @@ export function applyAutoCaptureBatch(
               tx.kind === 'expense' &&
               tx.status === 'confirmed' &&
               tx.autoCaptured &&
-              tx.paymentChannel === 'alipay' &&
+              (tx.paymentChannel === 'alipay' ||
+                tx.paymentChannel === 'wechat_pay' ||
+                tx.paymentChannel === 'bank_app') &&
               tx.date === parsed.originalPurchaseDate &&
               tx.amountMinor === parsed.confirmedTotalMinor &&
               tx.currency === parsed.currency &&
-              isPlaceholderMerchantName(tx.merchant),
+              (isPlaceholderMerchantName(tx.merchant) ||
+                NON_EXPENSE_MERCHANT_HINT_PATTERN.test(tx.merchant)),
           );
           if (targetIdx !== -1) {
             const [removed] = transactions.splice(targetIdx, 1);

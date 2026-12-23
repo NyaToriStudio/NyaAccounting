@@ -204,6 +204,10 @@ jobs:
           set -euo pipefail
           cat >> android/app/build.gradle <<'GRADLE'
 
+          dependencies {
+            implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+          }
+
           // Expo Updates 57.0.12 requests this dependency as [1.81, 1.82).
           configurations.configureEach {
             resolutionStrategy.force 'org.bouncycastle:bcprov-jdk15to18:1.81'
